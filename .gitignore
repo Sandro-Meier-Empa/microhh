@@ -8,3 +8,10 @@ __pycache__/
 local_archives/
 cases/tata_steel_per/cross_to_nc.py
 cases/tata_steel_per/microhh_tools.py
+
+# Local build directories and Python artefacts
+build*/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+microhh_py/
