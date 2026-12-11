@@ -207,6 +207,8 @@ class Fields
 
         std::mutex tmp_fld_mutex;
         // cross sections
+        std::vector<std::string> tracerlist; ///< List with the passive scalars (tracers) from the ini file.
+
         std::vector<std::string> crosslist; ///< List with all crosses from the ini file.
         std::vector<std::string> dumplist;  ///< List with all 3d dumps from the ini file.
 
@@ -218,6 +220,8 @@ class Fields
         std::vector<std::string> cross_fluxbot;
         std::vector<std::string> cross_fluxtop;
         std::vector<std::string> cross_path;
+        std::vector<std::string> cross_ueff;
+        std::vector<std::string> cross_veff;
 
         void check_added_cross(
                 const std::string&,

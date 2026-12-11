@@ -482,6 +482,43 @@ namespace
         return std::make_pair(path, nmask_proj);
     }
 
+    /**
+     * Sums for the mean of `data`, weighted with the mass (rho * weight * dz) of the cell
+     * centered field `weight`, over all cells in the mask. Returns the pair
+     * {sum(rho*weight*dz * data), sum(rho*weight*dz)}. `data` is interpolated to the cell
+     * center over the index distance `stagger`. The sums are accumulated in double precision.
+     */
+    template<typename TF>
+    std::pair<double, double> calc_path_weighted_sums(
+            const TF* const restrict weight, const TF* const restrict data,
+            const TF* const restrict dz, const TF* const restrict rho,
+            const TF offset, const int stagger,
+            const unsigned int* const mask, const unsigned int flag,
+            const int istart, const int iend, const int jstart, const int jend, const int kstart, const int kend,
+            const int jj, const int kk)
+    {
+        double sum_data = 0.;
+        double sum_mass = 0.;
+
+        for (int k=kstart; k<kend; ++k)
+        {
+            const double rhodz = rho[k]*dz[k];
+
+            for (int j=jstart; j<jend; ++j)
+                #pragma ivdep
+                for (int i=istart; i<iend; ++i)
+                {
+                    const int ijk = i + j*jj + k*kk;
+                    const double mass = in_mask<double>(mask[ijk], flag) * rhodz * weight[ijk];
+
+                    sum_data += mass * (0.5*(double(data[ijk]) + double(data[ijk+stagger])) + offset);
+                    sum_mass += mass;
+                }
+        }
+
+        return std::make_pair(sum_data, sum_mass);
+    }
+
     template<typename TF>
     std::pair<int, int> calc_cover(
             const TF* const restrict fld, const TF offset, const TF threshold,
@@ -912,6 +949,14 @@ void Stats<TF>::add_profs(
         else if (it == "path")
         {
             add_time_series(var.name+"_path", var.longname + " path", fields.simplify_unit(var.unit, "kg m-2"), group_name);
+        }
+        else if (it == "ueff")
+        {
+            add_time_series(var.name+"_ueff", var.longname + " weighted mean U velocity", "m s-1", group_name);
+        }
+        else if (it == "veff")
+        {
+            add_time_series(var.name+"_veff", var.longname + " weighted mean V velocity", "m s-1", group_name);
         }
         else if (it == "cover")
         {
@@ -1464,6 +1509,7 @@ void Stats<TF>::calc_stats(
     calc_stats_flux(varname, fld, offset);
     calc_stats_grad(varname, fld);
     calc_stats_path(varname, fld);
+    calc_stats_weighted_wind(varname, fld);
     calc_stats_cover(varname, fld, offset, threshold);
     calc_stats_frac(varname, fld, offset, threshold);        
 }
@@ -1731,6 +1777,50 @@ void Stats<TF>::calc_stats_path(
             m.second.tseries.at(name).data = path.first / path.second;
         }
     }
+}
+
+template<typename TF>
+void Stats<TF>::calc_stats_weighted_wind(
+        const std::string& varname, const Field3d<TF>& fld)
+{
+    auto& gd = grid.get_grid_data();
+
+    // Concentration weighted mean (effective) wind: the mean of the horizontal velocity
+    // components, weighted with the mass (rhoref * fld * dz) of the field.
+    auto calc_weighted_wind = [&](
+            const std::string& name, const Field3d<TF>& vel, const TF offset, const int stagger)
+    {
+        if (std::find(varlist.begin(), varlist.end(), name) == varlist.end())
+            return;
+
+        for (auto& m : masks)
+        {
+            unsigned int flag;
+            const int* nmask;
+            set_flag(flag, nmask, m.second, fld.loc[2]);
+
+            std::pair<double, double> sums = calc_path_weighted_sums(
+                    fld.fld.data(), vel.fld.data(),
+                    gd.dz.data(), fields.rhoref.data(),
+                    offset, stagger,
+                    mfield.data(), flag,
+                    gd.istart, gd.iend,
+                    gd.jstart, gd.jend,
+                    gd.kstart, gd.kend,
+                    gd.icells, gd.ijcells);
+
+            master.sum(&sums.first, 1);
+            master.sum(&sums.second, 1);
+
+            // Without a positive mass in the mask, the weighted mean is not defined.
+            m.second.tseries.at(name).data = (sums.second > 0.)
+                ? static_cast<TF>(sums.first / sums.second)
+                : netcdf_fp_fillvalue<TF>();
+        }
+    };
+
+    calc_weighted_wind(varname + "_ueff", *fields.mp.at("u"), gd.utrans, 1);
+    calc_weighted_wind(varname + "_veff", *fields.mp.at("v"), gd.vtrans, gd.icells);
 }
 
 template<typename TF>

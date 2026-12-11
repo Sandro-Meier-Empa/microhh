@@ -25,6 +25,7 @@
 #include <cmath>
 #include <algorithm>    // std::count
 #include <stdexcept>
+#include <netcdf.h>
 
 #include "master.h"
 #include "grid.h"
@@ -196,6 +197,64 @@ namespace
                 }
     }
 
+    // Help function(s) to switch between the different NetCDF data types
+    template<typename TF> TF netcdf_fp_fillvalue();
+    template<> double netcdf_fp_fillvalue<double>() { return NC_FILL_DOUBLE; }
+    template<> float  netcdf_fp_fillvalue<float>()  { return NC_FILL_FLOAT; }
+
+    /**
+     * Vertical mean of `data`, weighted with the mass path (rhoref * weight * dz) of the
+     * cell centered field `weight`:
+     *     mean(i,j) = sum_k(rhoref*weight*dz * data) / sum_k(rhoref*weight*dz)
+     * `data` is interpolated to the cell center over the index distance `stagger`
+     * (1 for the u-location, icells for the v-location, 0 for cell centered fields).
+     * Columns without a positive mass path have no defined mean and are set to `fillvalue`.
+     */
+    template<typename TF>
+    void calc_cross_path_weighted_mean(
+            TF* const restrict mean, TF* const restrict path,
+            const TF* const restrict weight, const TF* const restrict data,
+            const TF* const restrict rhoref, const TF* const restrict dz,
+            const TF offset, const TF fillvalue, const int stagger,
+            const int jj, const int kk,
+            const int istart, const int iend,
+            const int jstart, const int jend,
+            const int kstart, const int kend)
+    {
+        using namespace Finite_difference::O2;
+
+        for (int j=jstart; j<jend; ++j)
+            #pragma ivdep
+            for (int i=istart; i<iend; ++i)
+            {
+                const int ij = i + j*jj;
+                mean[ij] = TF(0.);
+                path[ij] = TF(0.);
+            }
+
+        // Integrate with height.
+        for (int k=kstart; k<kend; ++k)
+            for (int j=jstart; j<jend; ++j)
+                #pragma ivdep
+                for (int i=istart; i<iend; ++i)
+                {
+                    const int ij  = i + j*jj;
+                    const int ijk = i + j*jj + k*kk;
+                    const TF mass = rhoref[k] * weight[ijk] * dz[k];
+
+                    mean[ij] += mass * (interp2(data[ijk], data[ijk+stagger]) + offset);
+                    path[ij] += mass;
+                }
+
+        // Normalize.
+        for (int j=jstart; j<jend; ++j)
+            #pragma ivdep
+            for (int i=istart; i<iend; ++i)
+            {
+                const int ij = i + j*jj;
+                mean[ij] = (path[ij] > TF(0.)) ? mean[ij] / path[ij] : fillvalue;
+            }
+    }
 
     template<typename TF>
     void calc_cross_height_threshold(
@@ -735,6 +794,55 @@ int Cross<TF>::cross_path(TF* restrict data, std::string name, int iotime)
     return nerror;
 }
 
+
+/**
+ * This routine calculates the vertical mean of `data`, weighted with the mass path
+ * (rhoref * weight * dz) of the cell centered field `weight`, and writes an xy
+ * cross-section of it. With `weight` a tracer and `data` a velocity component, this
+ * is the concentration weighted (effective) wind of the tracer column.
+ * @param weight Pointer to the cell centered field that provides the weights
+ * @param data Pointer to the field that is averaged
+ * @param offset Offset that is added to data (Galilean transformation velocity)
+ * @param loc Location of data on the staggered grid
+ * @param name String containing the output name of the cross-section
+ */
+template<typename TF>
+int Cross<TF>::cross_path_weighted_mean(
+        const TF* restrict weight, const TF* restrict data, const TF offset,
+        const std::array<int,3>& loc, std::string name, int iotime)
+{
+    auto& gd = grid.get_grid_data();
+
+    int nerror = 0;
+    const TF no_offset = 0.;
+
+    // Index distance over which data is interpolated to the cell center.
+    int stagger = 0;
+    if (loc[0] == 1)
+        stagger = 1;
+    else if (loc[1] == 1)
+        stagger = gd.icells;
+
+    auto mean = fields.get_tmp_xy();
+    auto path = fields.get_tmp_xy();
+
+    calc_cross_path_weighted_mean<TF>(
+            mean->data(), path->data(),
+            weight, data,
+            fields.rhoref.data(), gd.dz.data(),
+            offset, netcdf_fp_fillvalue<TF>(), stagger,
+            gd.icells, gd.ijcells,
+            gd.istart, gd.iend,
+            gd.jstart, gd.jend,
+            gd.kstart, gd.kend);
+
+    nerror += cross_plane(mean->data(), no_offset, name, iotime);
+
+    fields.release_tmp_xy(mean);
+    fields.release_tmp_xy(path);
+
+    return nerror;
+}
 
 /**
  * This routine calculates the lowest or highest height where data > threshold,

@@ -54,6 +54,7 @@ class Cross
         int cross_lngrad(TF*, std::string, int);
         int cross_plane (TF*, const TF, std::string, int);
         int cross_path  (TF*, std::string, int);
+        int cross_path_weighted_mean(const TF*, const TF*, const TF, const std::array<int,3>&, std::string, int);
         int cross_height_threshold(TF*, TF, Cross_direction, std::string, int);
         int cross_soil  (TF*, const std::string&, const int);
 

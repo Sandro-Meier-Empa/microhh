@@ -404,9 +404,9 @@ Fields<TF>::Fields(Master& masterin, Grid<TF>& gridin, Soil_grid<TF>& soilgridin
     const std::string group_name = "default";
 
     // Initialize the passive scalars
-    std::vector<std::string> slist = input.get_list<std::string>(
+    tracerlist = input.get_list<std::string>(
             "fields", "slist", "", std::vector<std::string>());
-    for (auto& s : slist)
+    for (auto& s : tracerlist)
     {
         init_prognostic_field(s, s, "-", group_name, gd.sloc);
         sp.at(s)->visc = input.get_item<TF>("fields", "svisc", s);
@@ -596,6 +596,13 @@ void Fields<TF>::create_cross(Cross<TF>& cross)
             check_added_cross(it.first, "_fluxbot", crosslist_global, cross_fluxbot);
             check_added_cross(it.first, "_fluxtop", crosslist_global, cross_fluxtop);
             check_added_cross(it.first, "_path",    crosslist_global, cross_path);
+        }
+
+        // Concentration weighted vertical mean (effective) wind of the scalars.
+        for (auto& it : sp)
+        {
+            check_added_cross(it.first, "_ueff",    crosslist_global, cross_ueff);
+            check_added_cross(it.first, "_veff",    crosslist_global, cross_veff);
         }
 
         for (auto& it : sd)
@@ -1174,6 +1181,8 @@ void Fields<TF>::create_stats(Stats<TF>& stats)
     const std::string group_name = "default";
 
     const std::vector<std::string> stat_op_def = {"mean", "2", "3", "4", "w", "grad", "diff", "flux", "path"};
+    // Tracers additionally get their concentration weighted mean (effective) wind.
+    const std::vector<std::string> stat_op_tracer = {"mean", "2", "3", "4", "w", "grad", "diff", "flux", "path", "ueff", "veff"};
     const std::vector<std::string> stat_op_w = {"mean", "2", "3", "4"};
     const std::vector<std::string> stat_op_p = {"mean", "2", "w", "grad"};
 
@@ -1184,6 +1193,8 @@ void Fields<TF>::create_stats(Stats<TF>& stats)
         {
             if (it.first == "w")
                 stats.add_profs(*it.second, "zh", stat_op_w, it.second->group);
+            else if (std::find(tracerlist.begin(), tracerlist.end(), it.first) != tracerlist.end())
+                stats.add_profs(*it.second, "z", stat_op_tracer, it.second->group);
             else
                 stats.add_profs(*it.second, "z", stat_op_def, it.second->group);
         }
@@ -1514,6 +1525,14 @@ void Fields<TF>::exec_cross(Cross<TF>& cross, unsigned long iotime)
     
     for (auto& it : cross_path)
         cross.cross_path(a.at(it)->fld.data(), a.at(it)->name+"_path", iotime);
+
+    for (auto& it : cross_ueff)
+        cross.cross_path_weighted_mean(
+                a.at(it)->fld.data(), mp.at("u")->fld.data(), gd.utrans, gd.uloc, a.at(it)->name+"_ueff", iotime);
+
+    for (auto& it : cross_veff)
+        cross.cross_path_weighted_mean(
+                a.at(it)->fld.data(), mp.at("v")->fld.data(), gd.vtrans, gd.vloc, a.at(it)->name+"_veff", iotime);
 }
 
 template<typename TF>
