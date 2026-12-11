@@ -1,6 +1,7 @@
 import sys, os
 
-from microhh_py import microhh_tools as mht
+sys.path.append('../python/')
+import microhh_tools as mht
 
 # import taylorgreen.taylorgreenconv as tg
 # import conservation.run_conservation as conv

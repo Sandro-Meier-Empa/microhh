@@ -5,7 +5,7 @@ import subprocess
 import glob
 import os
 
-from microhh_py import microhh_tools as mht
+import microhh_tools as mht
 
 # def mht.execute(task):
 #    return subprocess.call(task, shell=True, executable='/bin/bash')

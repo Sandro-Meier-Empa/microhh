@@ -1,7 +1,7 @@
 import numpy as np
 import xarray as xr
 
-from microhh_py import microhh_tools as mht
+import microhh_tools as mht
 
 def xr_read_all(f, groups=['default'], decode_times=True):
     # Read all NetCDF groups into a single Dataset.

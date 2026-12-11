@@ -4,7 +4,8 @@ import os
 import copy
 import shutil
 
-from microhh_py import microhh_tools as mhtt
+sys.path.append('../../python/')
+import microhh_tools as mht
 
 # Case configuration dicts
 no_opts = {}

@@ -1,7 +1,8 @@
 import sys
 import numpy as np
 
-from microhh_py import microhh_tools as mht
+sys.path.append('../../python/')
+import microhh_tools as mht
 from . import taylorgreen_funcs
 
 no_opts = {}

@@ -1,5 +1,5 @@
 import numpy as np
-from microhh_py import microhh_tools as mht
+import microhh_tools as mht
 
 class Parse_TaylorGreen:
     def __init__(self, time, visc, path):

@@ -1,7 +1,8 @@
 import sys
 import os
 
-from microhh_py import microhh_tools as mht
+sys.path.append('../python/')
+import microhh_tools as mht
 
 from conservation_source.conservation_test import run_conservation_test
 
