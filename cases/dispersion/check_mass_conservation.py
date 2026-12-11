@@ -10,7 +10,7 @@ def xr_read_all(f, groups=['default'], decode_times=True):
         dss.append(xr.open_dataset(f, group=group, decode_times=decode_times))
     return xr.merge(dss)
 
-dtype = np.float64
+dtype = np.float32
 
 ini = mht.Read_namelist('dispersion.ini')
 
