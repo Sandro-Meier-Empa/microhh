@@ -80,6 +80,8 @@ void Buffer<TF>::prepare_device()
             sigma_z_local.allocate(gd.kcells);
             cuda_safe_call(cudaMemcpy(sigma_z_local, sigmaz.data(), nmemsize, cudaMemcpyHostToDevice));
         }
+
+        fields.release_tmp(tmp);
     }
 }
 
