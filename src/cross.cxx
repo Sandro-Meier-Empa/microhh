@@ -862,6 +862,9 @@ int Cross<TF>::cross_path_weighted_mean(
         const TF* restrict weight, const TF* restrict data, const TF offset,
         const std::array<int,3>& loc, std::string name, int iotime)
 {
+    if (is_blacklisted(blacklist_xy, name))
+        return 0;
+
     auto& gd = grid.get_grid_data();
 
     int nerror = 0;
