@@ -43,7 +43,7 @@ namespace
     // TODO use interp2 functions instead of manual interpolation
     template<typename TF> __global__
     void calc_mom_2nd_g(const TF* __restrict__ u, const TF* __restrict__ v, const TF* __restrict__ w,
-                        TF* __restrict__ mom, const TF* __restrict__ dz,
+                        TF* __restrict__ mom,
                         int istart, int jstart, int kstart,
                         int iend,   int jend,   int kend,
                         int jj,     int kk)
@@ -56,15 +56,16 @@ namespace
         if (i < iend && j < jend && k < kend)
         {
             const int ijk = i + j*jj + k*kk;
-            mom[ijk] = (TF(0.5)*(u[ijk]+u[ijk+ii])
-                      + TF(0.5)*(v[ijk]+v[ijk+jj])
-                      + TF(0.5)*(w[ijk]+w[ijk+kk]))*dz[k];
+            // The weighting with dz is done in `Field3d_operators::calc_mean_g`.
+            mom[ijk] = TF(0.5)*(u[ijk]+u[ijk+ii])
+                     + TF(0.5)*(v[ijk]+v[ijk+jj])
+                     + TF(0.5)*(w[ijk]+w[ijk+kk]);
         }
     }
 
     template<typename TF> __global__
     void calc_tke_2nd_g(const TF* __restrict__ u, const TF* __restrict__ v, const TF* __restrict__ w,
-                        TF* __restrict__ tke, const TF* __restrict__ dz,
+                        TF* __restrict__ tke,
                         int istart, int jstart, int kstart,
                         int iend,   int jend,   int kend,
                         int jj,     int kk)
@@ -77,9 +78,10 @@ namespace
         if (i < iend && j < jend && k < kend)
         {
             const int ijk = i + j*jj + k*kk;
-            tke[ijk] = ( TF(0.5)*(fm::pow2(u[ijk])+fm::pow2(u[ijk+ii]))
-                       + TF(0.5)*(fm::pow2(v[ijk])+fm::pow2(v[ijk+jj]))
-                       + TF(0.5)*(fm::pow2(w[ijk])+fm::pow2(w[ijk+kk])))*dz[k];
+            // The weighting with dz is done in `Field3d_operators::calc_mean_g`.
+            tke[ijk] = TF(0.5)*(fm::pow2(u[ijk])+fm::pow2(u[ijk+ii]))
+                     + TF(0.5)*(fm::pow2(v[ijk])+fm::pow2(v[ijk+jj]))
+                     + TF(0.5)*(fm::pow2(w[ijk])+fm::pow2(w[ijk+kk]));
         }
     }
 
@@ -185,7 +187,7 @@ TF Fields<TF>::check_momentum()
 
     calc_mom_2nd_g<TF><<<gridGPU, blockGPU>>>(
         mp.at("u")->fld_g, mp.at("v")->fld_g, mp.at("w")->fld_g,
-        tmp1->fld_g, gd.dz_g,
+        tmp1->fld_g,
         gd.istart, gd.jstart, gd.kstart,
         gd.iend,   gd.jend,   gd.kend,
         gd.icells, gd.ijcells);
@@ -217,7 +219,7 @@ TF Fields<TF>::check_tke()
 
     calc_tke_2nd_g<TF><<<gridGPU, blockGPU>>>(
         mp.at("u")->fld_g, mp.at("v")->fld_g, mp.at("w")->fld_g,
-        tmp1->fld_g, gd.dz_g,
+        tmp1->fld_g,
         gd.istart, gd.jstart, gd.kstart,
         gd.iend,   gd.jend,   gd.kend,
         gd.icells, gd.ijcells);
