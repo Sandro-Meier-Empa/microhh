@@ -78,7 +78,7 @@ class Boundary_lateral
         Fields<TF>& fields;
         Field3d_io<TF> field3d_io;
 
-        void read_lbc(TF&, TF&, Lbc_map<TF>&, Lbc_map<TF>&, Lbc_map<TF>&, Lbc_map<TF>&, const int);
+        void read_lbc(double&, double&, Lbc_map<TF>&, Lbc_map<TF>&, Lbc_map<TF>&, Lbc_map<TF>&, const int);
         void read_xy_slice(
                 std::vector<TF>&, const std::string&, const int);
 

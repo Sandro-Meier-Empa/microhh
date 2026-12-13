@@ -685,9 +685,10 @@ namespace
     };
 
 
+    // The mass fluxes are accumulated in double precision: the net inflow is a small difference of large sums.
     template<typename TF, Lbc_location lbc_location>
     void calc_div_x(
-            TF& div,
+            double& div,
             const TF* const restrict lbc_u,
             const TF* const restrict rhoref,
             const TF* const restrict dz,
@@ -715,15 +716,15 @@ namespace
 
                 // Div = east-west.
                 if (lbc_location == Lbc_location::East)
-                    div += rhoref[k+kgc] * dy * dz[k+kgc] * lbc_u[ijk_e];
+                    div += double(rhoref[k+kgc]) * dy * dz[k+kgc] * lbc_u[ijk_e];
                 else
-                    div -= rhoref[k+kgc] * dy * dz[k+kgc] * lbc_u[ijk_w];
+                    div -= double(rhoref[k+kgc]) * dy * dz[k+kgc] * lbc_u[ijk_w];
             }
     }
 
     template<typename TF, Lbc_location lbc_location>
     void calc_div_y(
-            TF& div,
+            double& div,
             const TF* const restrict lbc_v,
             const TF* const restrict rhoref,
             const TF* const restrict dz,
@@ -753,9 +754,9 @@ namespace
 
                 // Div = north-south.
                 if (lbc_location == Lbc_location::North)
-                    div += rhoref[k+kgc] * dx * dz[k+kgc] * lbc_v[ijk_n];
+                    div += double(rhoref[k+kgc]) * dx * dz[k+kgc] * lbc_v[ijk_n];
                 else
-                    div -= rhoref[k+kgc] * dx * dz[k+kgc] * lbc_v[ijk_s];
+                    div -= double(rhoref[k+kgc]) * dx * dz[k+kgc] * lbc_v[ijk_s];
             }
     }
 
@@ -914,7 +915,7 @@ void Boundary_lateral<TF>::init()
 
 template <typename TF>
 void Boundary_lateral<TF>::read_lbc(
-        TF& div_u, TF& div_v,
+        double& div_u, double& div_v,
         Lbc_map<TF>& lbc_w_in,
         Lbc_map<TF>& lbc_e_in,
         Lbc_map<TF>& lbc_s_in,
@@ -1208,8 +1209,8 @@ void Boundary_lateral<TF>::create(
     if (!sw_timedep)
     {
         // Read LBC data directly into `lbc_{w/e/n/s}`.
-        TF div_u = 0;
-        TF div_v = 0;
+        double div_u = 0;
+        double div_v = 0;
         const int iotime = 0;
         read_lbc(div_u, div_v, lbc_w, lbc_e, lbc_s, lbc_n, iotime);
 
@@ -1217,7 +1218,7 @@ void Boundary_lateral<TF>::create(
             read_xy_slice(w_top_2d, "w_top", 0);
         else
         {
-            const TF w_top_mean = -(div_u + div_v) / (fields.rhorefh[gd.kend] * gd.xsize * gd.ysize);
+            const TF w_top_mean = static_cast<TF>(-(div_u + div_v) / (double(fields.rhorefh[gd.kend]) * gd.xsize * gd.ysize));
             std::fill(w_top_2d.begin(), w_top_2d.end(), w_top_mean);
 
             std::string message =
@@ -1247,11 +1248,11 @@ void Boundary_lateral<TF>::create(
         unsigned long next_iotime = next_index * iloadtime / iiotimeprec;
 
         // Read previous and next LBC values.
-        TF div_u_prev = 0;
-        TF div_v_prev = 0;
+        double div_u_prev = 0;
+        double div_v_prev = 0;
 
-        TF div_u_next = 0;
-        TF div_v_next = 0;
+        double div_u_next = 0;
+        double div_v_next = 0;
 
         read_lbc(div_u_prev, div_v_prev, lbc_w_prev, lbc_e_prev, lbc_s_prev, lbc_n_prev, prev_iotime);
         read_lbc(div_u_next, div_v_next, lbc_w_next, lbc_e_next, lbc_s_next, lbc_n_next, next_iotime);
@@ -1263,8 +1264,8 @@ void Boundary_lateral<TF>::create(
         }
         else
         {
-            w_top_prev = -(div_u_prev + div_v_prev) / (fields.rhorefh[gd.kend] * gd.xsize * gd.ysize);
-            w_top_next = -(div_u_next + div_v_next) / (fields.rhorefh[gd.kend] * gd.xsize * gd.ysize);
+            w_top_prev = static_cast<TF>(-(div_u_prev + div_v_prev) / (double(fields.rhorefh[gd.kend]) * gd.xsize * gd.ysize));
+            w_top_next = static_cast<TF>(-(div_u_next + div_v_next) / (double(fields.rhorefh[gd.kend]) * gd.xsize * gd.ysize));
 
             std::string message1 =
                     "- div(u) = " + std::to_string(div_u_prev)
@@ -1666,8 +1667,8 @@ void Boundary_lateral<TF>::update_time_dependent(
             // Read new LBC values.
             const int next_index = next_itime / iloadtime;
 
-            TF div_u_next = 0;
-            TF div_v_next = 0;
+            double div_u_next = 0;
+            double div_v_next = 0;
             read_lbc(div_u_next, div_v_next, lbc_w_next, lbc_e_next, lbc_s_next, lbc_n_next, next_iotime);
 
             // Read in or calculate new `w_top`.
@@ -1679,7 +1680,7 @@ void Boundary_lateral<TF>::update_time_dependent(
             else
             {
                 w_top_prev = w_top_next;
-                w_top_next = -(div_u_next + div_v_next) / (fields.rhorefh[gd.kend] * gd.xsize * gd.ysize);
+                w_top_next = static_cast<TF>(-(div_u_next + div_v_next) / (double(fields.rhorefh[gd.kend]) * gd.xsize * gd.ysize));
 
                 std::string message2 =
                         "- div(u) = " + std::to_string(div_u_next)
