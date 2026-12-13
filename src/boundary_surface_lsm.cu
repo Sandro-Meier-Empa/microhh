@@ -728,7 +728,7 @@ void Boundary_surface_lsm<TF>::exec(
 }
 
 template<typename TF>
-void Boundary_surface_lsm<TF>::exec_column(Column<TF>& column)
+void Boundary_surface_lsm<TF>::exec_column(Column<TF>& column, Thermo<TF>& thermo)
 {
     const TF no_offset = 0.;
 

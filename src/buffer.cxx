@@ -183,6 +183,11 @@ Buffer<TF>::Buffer(Master& masterin, Grid<TF>& gridin, Fields<TF>& fieldsin, Inp
 
         if (swbuffer_3d && swtimedep_buffer_3d)
             loadfreq = inputin.get_item<int>("buffer", "loadfreq", "");
+
+        #ifdef USECUDA
+        if (swbuffer_3d || swupdate_local)
+            throw std::runtime_error("swbuffer_3d and swupdate_local are not (yet) supported on the GPU");
+        #endif
     }
 
     if (swbuffer && swupdate)
@@ -539,6 +544,7 @@ void Buffer<TF>::exec(Stats<TF>& stats)
 
     fields.release_tmp(tmp);
 }
+#endif
 
 
 template <typename TF>
@@ -628,7 +634,6 @@ void Buffer<TF>::update_time_dependent(
             f0, f1, ncells);
     }
 }
-#endif
 
 #ifdef FLOAT_SINGLE
 template class Buffer<float>;
