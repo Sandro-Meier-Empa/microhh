@@ -80,6 +80,9 @@ class Subdomain
         unsigned int savetime_bcs;
         unsigned int savetime_buffer;
 
+        std::vector<std::string> slist;      // Scalars for which the LBCs are saved.
+        std::vector<std::string> lbc_fields; // `u`, `v`, `w` and the scalars in `slist`.
+
         std::map<std::string, std::unique_ptr<NN_interpolator<TF>>> lbc_w;
         std::map<std::string, std::unique_ptr<NN_interpolator<TF>>> lbc_e;
         std::map<std::string, std::unique_ptr<NN_interpolator<TF>>> lbc_s;

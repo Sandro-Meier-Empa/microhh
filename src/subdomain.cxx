@@ -81,6 +81,9 @@ Subdomain<TF>::Subdomain(
 
         savetime_bcs = inputin.get_item<int>("subdomain", "savetime_bcs", "");
 
+        // Scalars for which the lateral boundary conditions are saved. An empty list selects all scalars.
+        slist = inputin.get_list<std::string>("subdomain", "slist", "", std::vector<std::string>());
+
         if (sw_save_buffer)
         {
             savetime_buffer = inputin.get_item<int>("subdomain", "savetime_buffer", "");
@@ -216,14 +219,29 @@ void Subdomain<TF>::create()
     };
 
     // Scalars.
-    for (auto& fld : fields.sp)
+    if (slist.empty())
     {
-        lbc_w.emplace(fld.first, setup_edge(x_w,  y_ew, z, gd.x, gd.y, gd.z));
-        lbc_w.emplace(fld.first, setup_edge(x_w,  y_ew, z, gd.x, gd.y, gd.z));
-        lbc_e.emplace(fld.first, setup_edge(x_e,  y_ew, z, gd.x, gd.y, gd.z));
-        lbc_s.emplace(fld.first, setup_edge(x_ns, y_s,  z, gd.x, gd.y, gd.z));
-        lbc_n.emplace(fld.first, setup_edge(x_ns, y_n,  z, gd.x, gd.y, gd.z));
+        for (auto& fld : fields.sp)
+            slist.push_back(fld.first);
     }
+    else
+    {
+        for (auto& name : slist)
+            if (fields.sp.find(name) == fields.sp.end())
+                throw std::runtime_error("Subdomain: \"" + name + "\" in slist is not a prognostic scalar.");
+    }
+
+    for (auto& name : slist)
+    {
+        lbc_w.emplace(name, setup_edge(x_w,  y_ew, z, gd.x, gd.y, gd.z));
+        lbc_e.emplace(name, setup_edge(x_e,  y_ew, z, gd.x, gd.y, gd.z));
+        lbc_s.emplace(name, setup_edge(x_ns, y_s,  z, gd.x, gd.y, gd.z));
+        lbc_n.emplace(name, setup_edge(x_ns, y_n,  z, gd.x, gd.y, gd.z));
+    }
+
+    // Fields for which the lateral boundary conditions are saved.
+    lbc_fields = {"u", "v", "w"};
+    lbc_fields.insert(lbc_fields.end(), slist.begin(), slist.end());
 
     // Velocity components.
     lbc_w.emplace("u", setup_edge(xh_w,  y_ew, z, gd.xh, gd.y, gd.z));
@@ -458,8 +476,17 @@ void Subdomain<TF>::save_bcs(
         // The statistics and restart tasks of the model read the host fields: wait until they are done.
         #pragma omp taskwait
 
-        for (auto& fld : fields.ap)
-            fields.backward_field_device_3d(fld.second->fld.data(), fld.second->fld_g);
+        if (save_buffer_now)
+        {
+            // The buffer is saved for all prognostic fields.
+            for (auto& fld : fields.ap)
+                fields.backward_field_device_3d(fld.second->fld.data(), fld.second->fld_g);
+        }
+        else
+        {
+            for (auto& name : lbc_fields)
+                fields.backward_field_device_3d(fields.ap.at(name)->fld.data(), fields.ap.at(name)->fld_g);
+        }
     }
     #endif
 
@@ -487,13 +514,15 @@ void Subdomain<TF>::save_bcs(
                 throw std::runtime_error("Error saving LBCs.");
         };
 
-        // Save all prognostic fields.
-        for (auto& fld : fields.ap)
+        // Save the velocity components and the selected scalars.
+        for (auto& name : lbc_fields)
         {
-            process_lbc(*lbc_w.at(fld.first), fld.second->fld, fld.first, "west");
-            process_lbc(*lbc_e.at(fld.first), fld.second->fld, fld.first, "east");
-            process_lbc(*lbc_s.at(fld.first), fld.second->fld, fld.first, "south");
-            process_lbc(*lbc_n.at(fld.first), fld.second->fld, fld.first, "north");
+            std::vector<TF>& fld = fields.ap.at(name)->fld;
+
+            process_lbc(*lbc_w.at(name), fld, name, "west");
+            process_lbc(*lbc_e.at(name), fld, name, "east");
+            process_lbc(*lbc_s.at(name), fld, name, "south");
+            process_lbc(*lbc_n.at(name), fld, name, "north");
         }
 
         if (sw_save_wtop)
