@@ -93,7 +93,7 @@ class Boundary_lateral
 
         // Sponge/diffusion layer:
         bool sw_sponge;
-        int n_sponge;
+        int n_sponge = 0;
         TF tau_sponge;
         TF w_diff;
 
