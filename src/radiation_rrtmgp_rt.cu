@@ -40,11 +40,15 @@
 #include "column.h"
 #include "tools.h"
 
-#include "Array.h"
-#include "Fluxes.h"
-#include "Fluxes_rt.h"
+#include "array.h"
+#include "fluxes.h"
+#include "fluxes_rt.h"
 
+#include "cub/cub.cuh"
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include "raytracer_definitions.h"
+#include "raytracer_vertical_grid.h"
 #include "subset_kernels_cuda.h"
 #include "gas_optics_rrtmgp_kernels_cuda_rt.h"
 #include "gpt_combine_kernels_cuda_rt.h"
@@ -53,6 +57,14 @@
 namespace
 {
     using namespace Radiation_rrtmgp_functions;
+
+    struct Tau_to_kext
+    {
+        const Float* tau;
+        const Float* dz;
+        int n_col;
+        __device__ Float operator()(const int i) const { return tau[i] / dz[i / n_col]; }
+    };
     using namespace Raytracer_definitions;
 
     __global__
@@ -81,6 +93,34 @@ namespace
             rt_flux_abs_dif[ijk_nogc] *= fac;
 
             thlt_rad[ijk] += rt_flux_abs_dir[ijk_nogc] + rt_flux_abs_dif[ijk_nogc];
+        }
+    }
+
+    __global__
+    void calc_tendency_rt(
+            Float* __restrict__ thlt_rad,
+            Float* __restrict__ rt_flux_abs,
+            const Float* __restrict__ rho, const Float* __restrict__ exner, const Float* __restrict__ dz,
+            const int istart, const int jstart, const int kstart,
+            const int iend, const int jend, const int kend,
+            const int igc, const int jgc, const int kgc,
+            const int jj, const int kk,
+            const int jj_nogc, const int kk_nogc)
+    {
+        const int i = blockIdx.x*blockDim.x + threadIdx.x + istart;
+        const int j = blockIdx.y*blockDim.y + threadIdx.y + jstart;
+        const int k = blockIdx.z + kstart;
+
+        if ( (i < iend) && (j < jend) && (k < kend) )
+        {
+            const Float fac = Float(1.) / (rho[k] * Constants::cp<Float> * exner[k]);
+
+            const int ijk = i + j*jj + k*kk;
+            const int ijk_nogc = (i-igc) + (j-jgc)*jj_nogc + (k-kgc)*kk_nogc;
+
+            rt_flux_abs[ijk_nogc] *= fac;
+
+            thlt_rad[ijk] += rt_flux_abs[ijk_nogc];
         }
     }
 
@@ -151,6 +191,92 @@ namespace
             flux_dn_sfc[ij] = rt_flux_sfc_dir[ij_nogc] + rt_flux_sfc_dif[ij_nogc];
         }
     }
+    __global__
+    void store_surface_fluxes_rt(
+            Float* __restrict__ flux_up_sfc, Float* __restrict__ flux_dn_sfc,
+            const Float* __restrict__ rt_flux_sfc_dn, const Float* __restrict__ rt_flux_sfc_up,
+            const int istart, const int iend,
+            const int jstart, const int jend,
+            const int igc, const int jgc,
+            const int jj, const int kk,
+            const int jj_nogc)
+    {
+        const int i = blockIdx.x*blockDim.x + threadIdx.x + istart;
+        const int j = blockIdx.y*blockDim.y + threadIdx.y + jstart;
+
+        if ( (i < iend) && (j < jend) )
+        {
+            const int ij = i + j*jj;
+            const int ij_nogc = (i-igc) + (j-jgc)*jj_nogc;
+            flux_up_sfc[ij] = rt_flux_sfc_up[ij_nogc];
+            flux_dn_sfc[ij] = rt_flux_sfc_dn[ij_nogc];
+        }
+    }
+
+    __global__
+        void convert_1d_to_rt_hr_kernels(
+            const int ncol,
+            const int nz,
+            const Float* z_lev,
+            const Float* flux_net,
+            Float* flux_rt_abs)
+        {
+            const int icol = blockIdx.x*blockDim.x + threadIdx.x;
+            const int iz = blockIdx.y*blockDim.y + threadIdx.y;
+
+            if ( (icol < ncol) && (iz < nz) )
+            {
+                const int idx = icol + iz*ncol;
+                const int idx_p = icol + (iz+1)*ncol;
+
+                flux_rt_abs[idx] = (flux_net[idx_p] - flux_net[idx])/(z_lev[iz+1] - z_lev[iz]);
+            }
+        }
+
+    __global__
+    void convert_1d_to_rt_flx_kernels(
+        const int ncol,
+        const int iz,
+        const Float* flux_1d_dn,
+        const Float* flux_1d_up,
+        Float* flux_rt_dn,
+        Float* flux_rt_up)
+    {
+        const int icol = blockIdx.x*blockDim.x + threadIdx.x;
+
+        if (icol < ncol)
+        {
+            const int idx_in = icol + iz*ncol;
+            flux_rt_dn[icol] = flux_1d_dn[idx_in];
+            flux_rt_up[icol] = flux_1d_up[idx_in];
+        }
+    }
+
+    void convert_1d_to_rt_output(
+        const int ncol,
+        const int nlay,
+        const int nz,
+        const Array_gpu<Float,1>& z_lev,
+        const Array_gpu<Float,2>& flux_up,
+        const Array_gpu<Float,2>& flux_dn,
+        const Array_gpu<Float,2>& flux_net,
+        Array_gpu<Float,2>& flux_tod_dn,
+        Array_gpu<Float,2>& flux_tod_up,
+        Array_gpu<Float,2>& flux_sfc_dn,
+        Array_gpu<Float,2>& flux_sfc_up,
+        Array_gpu<Float,3>& flux_abs)
+    {
+        const int block_col = 64;
+        const int grid_col = ncol/block_col + (ncol%block_col > 0);
+
+        convert_1d_to_rt_flx_kernels<<<grid_col, block_col>>>(ncol, 0, flux_dn.ptr(), flux_up.ptr(), flux_sfc_dn.ptr(), flux_sfc_up.ptr());
+        convert_1d_to_rt_flx_kernels<<<grid_col, block_col>>>(ncol, nz, flux_dn.ptr(), flux_up.ptr(), flux_tod_dn.ptr(), flux_tod_up.ptr());
+
+        const dim3 block_2d(block_col, 1, 1);
+        const dim3 grid_2d(grid_col, nz, 1);
+        convert_1d_to_rt_hr_kernels<<<grid_2d, block_2d>>>(
+            ncol, nz, z_lev.ptr(), flux_net.ptr(), flux_abs.ptr());
+    }
 
     __global__
     void set_to_value(Float* __restrict__ fld, const int nsize, const Float value)
@@ -204,7 +330,7 @@ namespace
 
     __global__
     void effective_radius_and_ciwp_to_gm2(
-            Float* __restrict__ rel, Float* __restrict__ rei,
+            Float* __restrict__ rel, Float* __restrict__ dei,
             Float* __restrict__ clwp, Float* __restrict__ ciwp,
             const Float* __restrict__ dz,
             const int ncol, const int nlay, const int kstart,
@@ -220,10 +346,10 @@ namespace
             const int idx = icol + ilay*ncol;
             const int idx_z = ilay + kstart;
             const Float rel_local = clwp[idx] > Float(0.) ? Float(1.e6) * sig_g_fac * pow(clwp[idx] / dz[idx_z] / four_third_pi_N0_rho_w, Float(1.)/Float(3.)) : Float(0.);
-            const Float rei_local = ciwp[idx] > Float(0.) ? Float(1.e6) * sig_g_fac * pow(ciwp[idx] / dz[idx_z] / four_third_pi_N0_rho_i, Float(1.)/Float(3.)) : Float(0.);
+            const Float dei_local = ciwp[idx] > Float(0.) ? Float(2.e6) * sig_g_fac * pow(ciwp[idx] / dz[idx_z] / four_third_pi_N0_rho_i, Float(1.)/Float(3.)) : Float(0.);
 
             rel[idx] = max(Float(2.5), min(rel_local, Float(21.5)));
-            rei[idx] = max(Float(10.), min(rei_local, Float(180.)));
+            dei[idx] = max(Float(10.), min(dei_local, Float(180.)));
 
             clwp[idx] *= Float(1.e3);
             ciwp[idx] *= Float(1.e3);
@@ -573,30 +699,28 @@ namespace
         // Read look-up table constants.
         Float radliq_lwr = coef_nc.get_variable<Float>("radliq_lwr");
         Float radliq_upr = coef_nc.get_variable<Float>("radliq_upr");
-        Float radliq_fac = coef_nc.get_variable<Float>("radliq_fac");
 
-        Float radice_lwr = coef_nc.get_variable<Float>("radice_lwr");
-        Float radice_upr = coef_nc.get_variable<Float>("radice_upr");
-        Float radice_fac = coef_nc.get_variable<Float>("radice_fac");
+        Float diamice_lwr = coef_nc.get_variable<Float>("diamice_lwr");
+        Float diamice_upr = coef_nc.get_variable<Float>("diamice_upr");
 
         Array<Float,2> lut_extliq(
-                coef_nc.get_variable<Float>("lut_extliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("extliq", {n_band, n_size_liq}), {n_size_liq, n_band});
         Array<Float,2> lut_ssaliq(
-                coef_nc.get_variable<Float>("lut_ssaliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("ssaliq", {n_band, n_size_liq}), {n_size_liq, n_band});
         Array<Float,2> lut_asyliq(
-                coef_nc.get_variable<Float>("lut_asyliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("asyliq", {n_band, n_size_liq}), {n_size_liq, n_band});
 
         Array<Float,3> lut_extice(
-                coef_nc.get_variable<Float>("lut_extice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("extice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
         Array<Float,3> lut_ssaice(
-                coef_nc.get_variable<Float>("lut_ssaice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("ssaice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
         Array<Float,3> lut_asyice(
-                coef_nc.get_variable<Float>("lut_asyice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("asyice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
 
         return Cloud_optics_gpu(
                 band_lims_wvn,
-                radliq_lwr, radliq_upr, radliq_fac,
-                radice_lwr, radice_upr, radice_fac,
+                radliq_lwr, radliq_upr,
+                diamice_lwr, diamice_upr,
                 lut_extliq, lut_ssaliq, lut_asyliq,
                 lut_extice, lut_ssaice, lut_asyice);
     }
@@ -609,7 +733,7 @@ namespace
         Netcdf_file coef_nc(master, coef_file, Netcdf_mode::Read);
 
         // Read look-up table coefficient dimensions
-        int n_band     = coef_nc.get_dimension_size("band_sw");
+        int n_band     = coef_nc.get_dimension_size("band");
         int n_hum      = coef_nc.get_dimension_size("relative_humidity");
         int n_philic = coef_nc.get_dimension_size("hydrophilic");
         int n_phobic = coef_nc.get_dimension_size("hydrophobic");
@@ -617,18 +741,18 @@ namespace
         Array<Float,2> band_lims_wvn({2, n_band});
 
         Array<Float,2> mext_phobic(
-                coef_nc.get_variable<Float>("mass_ext_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("mass_ext_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
         Array<Float,2> ssa_phobic(
-                coef_nc.get_variable<Float>("ssa_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("ssa_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
         Array<Float,2> g_phobic(
-                coef_nc.get_variable<Float>("asymmetry_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("asymmetry_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
 
         Array<Float,3> mext_philic(
-                coef_nc.get_variable<Float>("mass_ext_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("mass_ext_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
         Array<Float,3> ssa_philic(
-                coef_nc.get_variable<Float>("ssa_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("ssa_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
         Array<Float,3> g_philic(
-                coef_nc.get_variable<Float>("asymmetry_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("asymmetry_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
 
         Array<Float,1> rh_upper(
                 coef_nc.get_variable<Float>("relative_humidity2", {n_hum}), {n_hum});
@@ -875,30 +999,28 @@ namespace
         // Read look-up table constants.
         Float radliq_lwr = coef_nc.get_variable<Float>("radliq_lwr");
         Float radliq_upr = coef_nc.get_variable<Float>("radliq_upr");
-        Float radliq_fac = coef_nc.get_variable<Float>("radliq_fac");
 
-        Float radice_lwr = coef_nc.get_variable<Float>("radice_lwr");
-        Float radice_upr = coef_nc.get_variable<Float>("radice_upr");
-        Float radice_fac = coef_nc.get_variable<Float>("radice_fac");
+        Float diamice_lwr = coef_nc.get_variable<Float>("diamice_lwr");
+        Float diamice_upr = coef_nc.get_variable<Float>("diamice_upr");
 
         Array<Float,2> lut_extliq(
-                coef_nc.get_variable<Float>("lut_extliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("extliq", {n_band, n_size_liq}), {n_size_liq, n_band});
         Array<Float,2> lut_ssaliq(
-                coef_nc.get_variable<Float>("lut_ssaliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("ssaliq", {n_band, n_size_liq}), {n_size_liq, n_band});
         Array<Float,2> lut_asyliq(
-                coef_nc.get_variable<Float>("lut_asyliq", {n_band, n_size_liq}), {n_size_liq, n_band});
+                coef_nc.get_variable<Float>("asyliq", {n_band, n_size_liq}), {n_size_liq, n_band});
 
         Array<Float,3> lut_extice(
-                coef_nc.get_variable<Float>("lut_extice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("extice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
         Array<Float,3> lut_ssaice(
-                coef_nc.get_variable<Float>("lut_ssaice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("ssaice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
         Array<Float,3> lut_asyice(
-                coef_nc.get_variable<Float>("lut_asyice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
+                coef_nc.get_variable<Float>("asyice", {n_rghice, n_band, n_size_ice}), {n_size_ice, n_band, n_rghice});
 
         return Cloud_optics_rt(
                 band_lims_wvn,
-                radliq_lwr, radliq_upr, radliq_fac,
-                radice_lwr, radice_upr, radice_fac,
+                radliq_lwr, radliq_upr,
+                diamice_lwr, diamice_upr,
                 lut_extliq, lut_ssaliq, lut_asyliq,
                 lut_extice, lut_ssaice, lut_asyice);
     }
@@ -911,7 +1033,7 @@ namespace
         Netcdf_file coef_nc(master, coef_file, Netcdf_mode::Read);
 
         // Read look-up table coefficient dimensions
-        int n_band     = coef_nc.get_dimension_size("band_sw");
+        int n_band     = coef_nc.get_dimension_size("band");
         int n_hum      = coef_nc.get_dimension_size("relative_humidity");
         int n_philic = coef_nc.get_dimension_size("hydrophilic");
         int n_phobic = coef_nc.get_dimension_size("hydrophobic");
@@ -919,18 +1041,18 @@ namespace
         Array<Float,2> band_lims_wvn({2, n_band});
 
         Array<Float,2> mext_phobic(
-                coef_nc.get_variable<Float>("mass_ext_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("mass_ext_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
         Array<Float,2> ssa_phobic(
-                coef_nc.get_variable<Float>("ssa_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("ssa_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
         Array<Float,2> g_phobic(
-                coef_nc.get_variable<Float>("asymmetry_sw_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
+                coef_nc.get_variable<Float>("asymmetry_hydrophobic", {n_phobic, n_band}), {n_band, n_phobic});
 
         Array<Float,3> mext_philic(
-                coef_nc.get_variable<Float>("mass_ext_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("mass_ext_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
         Array<Float,3> ssa_philic(
-                coef_nc.get_variable<Float>("ssa_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("ssa_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
         Array<Float,3> g_philic(
-                coef_nc.get_variable<Float>("asymmetry_sw_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
+                coef_nc.get_variable<Float>("asymmetry_hydrophilic", {n_philic, n_hum, n_band}), {n_band, n_hum, n_philic});
 
         Array<Float,1> rh_upper(
                 coef_nc.get_variable<Float>("relative_humidity2", {n_hum}), {n_hum});
@@ -1027,6 +1149,25 @@ void Radiation_rrtmgp_rt<TF>::prepare_device()
     emis_sfc_g = emis_sfc;
     sfc_alb_dir_g = sfc_alb_dir;
     sfc_alb_dif_g = sfc_alb_dif;
+    sfc_scat_type_g = sfc_scat_type;
+
+    // TODO: couple to wind speed, if albedo effects of surface roughness turn out to be relevant
+    Array<Float,1> sfc_sigma2({gd.imax*gd.jmax});
+    sfc_sigma2.fill(Float(0.));
+    sfc_sigma2_g = sfc_sigma2;
+
+    // Build the vertical grid of the ray tracer from the half levels.
+    Array<Float,1> z_lev_rt({gd.ktot+1});
+    for (int k=0; k<gd.ktot+1; ++k)
+        z_lev_rt({k+1}) = gd.zh[gd.kstart+k];
+
+    Vertical_grid_gpu vgrid = build_vertical_grid(z_lev_rt, gd.ktot, kngrid_k);
+    z_lev_rt_g = std::move(vgrid.z_lev);
+    kn_z_lev_rt_g = std::move(vgrid.kn_z_lev);
+    z_lut_rt_g = std::move(vgrid.z_lut);
+    kn_z_lut_rt_g = std::move(vgrid.kn_z_lut);
+    lut_dz_rt = vgrid.lut_dz;
+    zsize_rt = vgrid.zsize;
 
     // Initialize the pointers.
     this->gas_concs_gpu = std::make_unique<Gas_concs_gpu>(gas_concs);
@@ -1048,9 +1189,33 @@ void Radiation_rrtmgp_rt<TF>::prepare_device()
         this->cloud_lw_gpu = std::make_unique<Cloud_optics_gpu>(
                 load_and_init_cloud_optics(master, "cloud_coefficients_lw.nc"));
 
+        if (sw_aerosol)
+        {
+            this->aerosol_lw_gpu = std::make_unique<Aerosol_optics_gpu>(
+                    load_and_init_aerosol_optics(master, "aerosol_optics_lw.nc"));
+        }
+        this->kdist_lw_rt = std::make_unique<Gas_optics_rrtmgp_rt>(
+                load_and_init_gas_optics_rt(master, *gas_concs_gpu, "coefficients_lw.nc"));
+
+        this->cloud_lw_rt = std::make_unique<Cloud_optics_rt>(
+                load_and_init_cloud_optics_rt(master, "cloud_coefficients_lw.nc"));
+
+        if (sw_aerosol)
+            this->aerosol_lw_rt = std::make_unique<Aerosol_optics_rt>(
+                    load_and_init_aerosol_optics_rt(master, "aerosol_optics_lw.nc"));
+
+
         const int nsfcsize = gd.ijcells*sizeof(Float);
         cuda_safe_call(cudaMalloc(&lw_flux_dn_sfc_g, nsfcsize));
         cuda_safe_call(cudaMalloc(&lw_flux_up_sfc_g, nsfcsize));
+
+        if (sw_longwave_3d)
+        {
+            cuda_safe_call(cudaMalloc(&lw_flux_sfc_dn_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&lw_flux_sfc_up_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&lw_flux_tod_dn_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&lw_flux_tod_up_rt_g, nsfcsize));
+        }
 
         const int ncolgptsize = n_col*kdist_lw_gpu->get_ngpt()*sizeof(Float);
         cuda_safe_call(cudaMalloc(&lw_flux_dn_inc_g, ncolgptsize));
@@ -1069,7 +1234,7 @@ void Radiation_rrtmgp_rt<TF>::prepare_device()
         if (sw_aerosol)
         {
             this->aerosol_sw_gpu = std::make_unique<Aerosol_optics_gpu>(
-                    load_and_init_aerosol_optics(master, "aerosol_optics.nc"));
+                    load_and_init_aerosol_optics(master, "aerosol_optics_sw.nc"));
             cuda_safe_call(cudaMalloc(&aod550_g, gd.imax*gd.jmax*sizeof(Float)));
         }
         this->kdist_sw_rt = std::make_unique<Gas_optics_rrtmgp_rt>(
@@ -1080,17 +1245,20 @@ void Radiation_rrtmgp_rt<TF>::prepare_device()
 
         if (sw_aerosol)
             this->aerosol_sw_rt = std::make_unique<Aerosol_optics_rt>(
-                    load_and_init_aerosol_optics_rt(master, "aerosol_optics.nc"));
+                    load_and_init_aerosol_optics_rt(master, "aerosol_optics_sw.nc"));
 
         const int nsfcsize = gd.ijcells*sizeof(Float);
         cuda_safe_call(cudaMalloc(&sw_flux_dn_sfc_g, nsfcsize));
         cuda_safe_call(cudaMalloc(&sw_flux_up_sfc_g, nsfcsize));
 
-        cuda_safe_call(cudaMalloc(&sw_flux_sfc_dir_rt_g, nsfcsize));
-        cuda_safe_call(cudaMalloc(&sw_flux_sfc_dif_rt_g, nsfcsize));
-        cuda_safe_call(cudaMalloc(&sw_flux_sfc_up_rt_g, nsfcsize));
-        cuda_safe_call(cudaMalloc(&sw_flux_tod_dn_rt_g, nsfcsize));
-        cuda_safe_call(cudaMalloc(&sw_flux_tod_up_rt_g, nsfcsize));
+        if (sw_shortwave_3d)
+        {
+            cuda_safe_call(cudaMalloc(&sw_flux_sfc_dir_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&sw_flux_sfc_dif_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&sw_flux_sfc_up_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&sw_flux_tod_dn_rt_g, nsfcsize));
+            cuda_safe_call(cudaMalloc(&sw_flux_tod_up_rt_g, nsfcsize));
+        }
 
         const int ncolgptsize = n_col*kdist_sw_rt->get_ngpt()*sizeof(Float);
         cuda_safe_call(cudaMalloc(&sw_flux_dn_dir_inc_g, ncolgptsize));
@@ -1109,7 +1277,9 @@ void Radiation_rrtmgp_rt<TF>::exec_longwave(
         Thermo<TF>& thermo, Microphys<TF>& microphys, Timeloop<TF>& timeloop, Stats<TF>& stats,
         Array_gpu<Float,2>& flux_up, Array_gpu<Float,2>& flux_dn, Array_gpu<Float,2>& flux_net,
         const Array_gpu<Float,2>& t_lay, const Array_gpu<Float,2>& t_lev, const Array_gpu<Float,1>& t_sfc,
-        const Array_gpu<Float,2>& h2o, const Array_gpu<Float,2>& clwp, const Array_gpu<Float,2>& ciwp,
+        const Array_gpu<Float,2>& h2o,
+        const Array_gpu<Float,2>& clwp, const Array_gpu<Float,2>& ciwp,
+        const Array_gpu<Float,2>& rel, const Array_gpu<Float,2>& dei,
         const bool compute_clouds)
 {
     constexpr int n_col_block = 1024;
@@ -1156,16 +1326,6 @@ void Radiation_rrtmgp_rt<TF>::exec_longwave(
     Array_gpu<Float,2> col_dry({n_col, n_lay});
     Gas_optics_rrtmgp_gpu::get_col_dry(col_dry, gas_concs_gpu->get_vmr("h2o"), p_lev.subset({{ {1, n_col}, {1, n_lev} }}));
 
-    // Constants for computation of liquid and ice droplet effective radius
-    const Float sig_g = 1.34;
-    const Float fac = std::exp(std::log(sig_g)*std::log(sig_g)); // no conversion to micron yet.
-
-    const TF Nc0 = microphys.get_Nc0();
-    const TF Ni0 = microphys.get_Ni0();
-
-    const Float four_third_pi_N0_rho_w = (4./3.)*M_PI*Nc0*Constants::rho_w<Float>;
-    const Float four_third_pi_N0_rho_i = (4./3.)*M_PI*Ni0*Constants::rho_i<Float>;
-
     const int block_col = 16;
     const int block_lay = 16;
     const int grid_col  = n_col_block/block_col + (n_col_block%block_col > 0);
@@ -1206,21 +1366,14 @@ void Radiation_rrtmgp_rt<TF>::exec_longwave(
         {
             auto clwp_subset = clwp.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
             auto ciwp_subset = ciwp.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
-            Array_gpu<Float,2> rel({n_col_in, n_lay});
-            Array_gpu<Float,2> rei({n_col_in, n_lay});
-
-            effective_radius_and_ciwp_to_gm2<<<gridGPU_re, blockGPU_re>>>(
-                    rel.ptr(), rei.ptr(),
-                    clwp_subset.ptr(), ciwp_subset.ptr(),
-                    gd.dz_g,
-                    n_col_in, n_lay, gd.kstart,
-                    four_third_pi_N0_rho_w, four_third_pi_N0_rho_i, fac);
+            auto rel_subset = rel.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
+            auto dei_subset = dei.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
 
             cloud_lw_gpu->cloud_optics(
                     clwp_subset,
                     ciwp_subset,
                     rel,
-                    rei,
+                    dei,
                     *cloud_optical_props_subset_in);
 
             // Add the cloud optical props to the gas optical properties.
@@ -1304,12 +1457,350 @@ void Radiation_rrtmgp_rt<TF>::exec_longwave(
 
 #ifdef USECUDA
 template<typename TF>
+void Radiation_rrtmgp_rt<TF>::exec_longwave_rt(
+        Thermo<TF>& thermo, Microphys<TF>& microphys, Timeloop<TF>& timeloop, Stats<TF>& stats,
+        Array_gpu<Float,2>& flux_up, Array_gpu<Float,2>& flux_dn, Array_gpu<Float,2>& flux_net,
+        Array_gpu<Float,2>& rt_flux_tod_dn, Array_gpu<Float,2>& rt_flux_tod_up,
+        Array_gpu<Float,2>& rt_flux_sfc_dn, Array_gpu<Float,2>& rt_flux_sfc_up,
+        Array_gpu<Float,3>& rt_flux_abs,
+        const Array_gpu<Float,2>& t_lay, const Array_gpu<Float,2>& t_lev, const Array_gpu<Float,1>& t_sfc,
+        const Array_gpu<Float,2>& rh, const Array_gpu<Float,2>& h2o,
+        Array_gpu<Float,2>& clwp, Array_gpu<Float,2>& ciwp,
+        Array_gpu<Float,2>& rel, Array_gpu<Float,2>& dei,
+        const bool compute_clouds, const bool run_raytracer)
+{
+    auto& gd = grid.get_grid_data();
+
+    const int n_col = gd.imax*gd.jmax;
+    const int n_lay = gd.ktot;
+    const int n_lev = gd.ktot+1;
+
+    const int n_gpt = this->kdist_sw_rt->get_ngpt();
+    const int n_bnd = this->kdist_sw_rt->get_nband();
+
+    const Bool top_at_1 = 0;
+
+    const Vector<int> grid_cells = {gd.imax, gd.jmax, gd.ktot};
+    const Vector<Float> grid_d = {gd.dx, gd.dy, zsize_rt / Float(gd.ktot)};
+    const Vector<int> kn_grid = {kngrid_i, kngrid_j, kngrid_k};
+
+    const Float grid_d_xy_min = min(gd.dx, gd.dy);
+
+    // initiate flux & heating rate arrays to 0
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(gd.jmax, gd.imax, rt_flux_tod_dn.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(gd.jmax, gd.imax, rt_flux_tod_up.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(gd.jmax, gd.imax, rt_flux_sfc_dn.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(gd.jmax, gd.imax, rt_flux_sfc_up.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_lay, gd.jmax, gd.imax, rt_flux_abs.ptr());
+
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_lev, gd.jmax, gd.imax, flux_up.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_lev, gd.jmax, gd.imax, flux_dn.ptr());
+    Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_lev, gd.jmax, gd.imax, flux_net.ptr());
+
+    // Define the pointers for the subsetting.
+    std::unique_ptr<Optical_props_arry_rt> optical_props =
+            std::make_unique<Optical_props_2str_rt>(n_col, n_lay, *kdist_lw_rt);
+    std::unique_ptr<Source_func_lw_rt> sources =
+            std::make_unique<Source_func_lw_rt>(n_col, n_lay, *kdist_lw_rt);
+    std::unique_ptr<Optical_props_2str_rt> cloud_optical_props =
+            std::make_unique<Optical_props_2str_rt>(n_col, n_lay, *cloud_lw_rt);
+    std::unique_ptr<Optical_props_2str_rt> aerosol_optical_props;
+
+    if (sw_aerosol)
+        aerosol_optical_props = std::make_unique<Optical_props_2str_rt>(n_col, n_lay, *aerosol_lw_rt);
+    else //initialise with cloud optics, pointer must exist here
+        aerosol_optical_props = std::make_unique<Optical_props_2str_rt>(n_col, n_lay, *cloud_lw_rt);
+
+    // Make views to the base state pointer.
+    auto p_lay_tmp = Array_gpu<Float,2>(thermo.get_basestate_fld_g("pref") + gd.kstart, {1, n_lay});
+    auto p_lev_tmp = Array_gpu<Float,2>(thermo.get_basestate_fld_g("prefh") + gd.kstart, {1, n_lev});
+
+    // // Make TOD flux arrays
+    Array_gpu<Float,1> lw_flux_dn_inc_local({n_col});// = Array_gpu<Float,2>(sw_flux_dn_dif_inc_g, {1, n_gpt});
+    gas_concs_gpu->set_vmr("h2o", h2o);
+
+    // plev and play need column dimension
+    auto p_lay = p_lay_tmp.subset({{ {1, n_col}, {1, n_lay} }});
+    auto p_lev = p_lev_tmp.subset({{ {1, n_col}, {1, n_lev} }});
+
+    // CvH: This can be done better: we now allocate a complete array.
+    Array_gpu<Float,2> col_dry({n_col, n_lay});
+    Gas_optics_rrtmgp_rt::get_col_dry(col_dry, gas_concs_gpu->get_vmr("h2o"), p_lev);
+
+    // main g-point loop
+    const Array<int, 2>& band_limits_gpt(this->kdist_sw_rt->get_band_lims_gpoint());
+
+    const Int rays_count = Int(pow(Float(2.), this->rays_count_power));
+    int previous_band = 0;
+
+    Float lw_tod_tot = 0;
+    for (int igpt=1; igpt<=n_gpt; ++igpt)
+    {
+        int band = 0;
+        for (int ibnd=1; ibnd<=n_bnd; ++ibnd)
+        {
+            if (igpt <= band_limits_gpt({2, ibnd}))
+            {
+                band = ibnd;
+                break;
+            }
+        }
+
+        /*
+        kdist_sw_rt->gas_optics(
+                igpt-1,
+                p_lay,
+                p_lev,
+                t_lay,
+                *gas_concs_gpu,
+                optical_props,
+                toa_src_dummy,
+                col_dry);
+                */
+
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_tau().ptr());
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_ssa().ptr());
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_g().ptr());
+
+        // We loop over the gas optics, due to memory constraints
+        constexpr int n_col_block = 1<<14; // 2^14
+
+        auto gas_optics_subset = [&](
+                const int col_s, const int n_col_subset)
+        {
+            // Run the gas_optics on a subset.
+            kdist_lw_rt->gas_optics(
+                    igpt,
+                    col_s,
+                    n_col_subset,
+                    n_col,
+                    p_lay,
+                    p_lev,
+                    t_lay,
+                    t_lev,
+                    t_sfc,
+                    *gas_concs_gpu,
+                    optical_props,
+                    *sources,
+                    col_dry);
+        };
+
+        const int n_blocks = n_col / n_col_block;
+        const int n_col_residual = n_col % n_col_block;
+
+        if (n_blocks > 0)
+        {
+            for (int n=0; n<n_blocks; ++n)
+            {
+                const int col_s = n*n_col_block;
+                gas_optics_subset(col_s, n_col_block);
+            }
+        }
+
+        if (n_col_residual > 0)
+        {
+            const int col_s = n_blocks*n_col_block;
+            gas_optics_subset(col_s, n_col_residual);
+        }
+
+        // Find maximum gasous optical depth to and compute lowest mean free path on the clearsky atmosphere
+
+        // Allocate temporary storage
+        void* d_temp_storage = nullptr;
+        size_t temp_storage_bytes = 0;
+
+        const int max_size = n_col * grid_cells.z;
+
+        Float* max_kext_gas_g = Tools_gpu::allocate_gpu<Float>(1);
+        cudaMemset(max_kext_gas_g, 0, sizeof(Float));
+
+        Float max_kext_gas = 0;
+        Float max_tau_cld = 0;
+
+        // Reduce over the extinction (tau/dz), so that the selection is also valid for non-uniform dz.
+        const Tau_to_kext to_kext{optical_props->get_tau().ptr(), gd.dz_g + gd.kstart, n_col};
+        thrust::counting_iterator<int> counting(0);
+        thrust::transform_iterator<Tau_to_kext, thrust::counting_iterator<int>, Float> kext_it(counting, to_kext);
+
+        // Get required temp storage size
+        cub::DeviceReduce::Max(d_temp_storage, temp_storage_bytes,
+                               kext_it, max_kext_gas_g, max_size);
+
+        // Allocate temp storage
+        cudaMalloc(&d_temp_storage, temp_storage_bytes);
+
+        // Compute max
+        cub::DeviceReduce::Max(d_temp_storage, temp_storage_bytes,
+                               kext_it, max_kext_gas_g, max_size);
+
+        cudaMemcpy(&max_kext_gas, max_kext_gas_g, sizeof(Float), cudaMemcpyDeviceToHost);
+        Tools_gpu::free_gpu<Float>(max_kext_gas_g);
+        cudaFree(d_temp_storage);
+
+        const Float lowest_gas_mean_free_path = Float(1.) / max_kext_gas;
+        const bool raytrace_gpoint = (lowest_gas_mean_free_path / grid_d_xy_min) > min_mfp_grid_ratio;
+
+        if (compute_clouds)
+        {
+            if (band > previous_band)
+            {
+                cloud_lw_rt->cloud_optics(
+                        band,
+                        clwp,
+                        ciwp,
+                        rel,
+                        dei,
+                        sw_lw_scattering,
+                        *cloud_optical_props);
+
+                if (sw_delta_cloud)
+                    cloud_optical_props->delta_scale();
+            }
+            // Add the cloud optical props to the gas optical properties.
+            add_to(
+                    dynamic_cast<Optical_props_2str_rt&>(*optical_props),
+                    dynamic_cast<Optical_props_2str_rt&>(*cloud_optical_props));
+        }
+        else
+        {
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, cloud_optical_props->get_tau().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, cloud_optical_props->get_ssa().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, cloud_optical_props->get_g().ptr());
+        }
+
+        if (sw_aerosol)
+        {
+            if (band > previous_band)
+            {
+                aerosol_sw_rt->aerosol_optics(
+                        band,
+                        *aerosol_concs_gpu,
+                        rh, p_lev,
+                        sw_lw_scattering,
+                        *aerosol_optical_props);
+
+                if (sw_delta_aer)
+                    aerosol_optical_props->delta_scale();
+            }
+            // Add the cloud optical props to the gas optical properties.
+            add_to(
+                    dynamic_cast<Optical_props_2str_rt&>(*optical_props),
+                    dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props));
+        }
+        else
+        {
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, aerosol_optical_props->get_tau().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, aerosol_optical_props->get_ssa().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, aerosol_optical_props->get_g().ptr());
+        }
+
+        std::unique_ptr<Fluxes_broadband_rt> fluxes =
+                std::make_unique<Fluxes_broadband_rt>(gd.imax, gd.jmax, n_lev, n_lev);
+
+        lw_flux_dn_inc_local.fill(lw_flux_dn_inc({1, igpt}));
+
+        constexpr int n_ang = 1;
+
+        rte_lw_rt.rte_lw(
+                optical_props,
+                top_at_1,
+                sw_lw_scattering,
+                *sources,
+                emis_sfc_g.subset({{ {band, band}, {1, n_col}}}),
+                lw_flux_dn_inc_local,
+                fluxes->get_flux_up(),
+                fluxes->get_flux_dn(),
+                n_ang);
+
+        fluxes->net_flux();
+
+        Gpt_combine_kernels_cuda_rt::add_from_gpoint(
+                  n_col, n_lev, flux_up.ptr(), flux_dn.ptr(), flux_net.ptr(),
+                  fluxes->get_flux_up().ptr(), fluxes->get_flux_dn().ptr(), fluxes->get_flux_net().ptr());
+        if (run_raytracer)
+        {
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(grid_cells.x, grid_cells.y, (*fluxes).get_flux_tod_dn().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(grid_cells.x, grid_cells.y, (*fluxes).get_flux_tod_up().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(grid_cells.x, grid_cells.y, (*fluxes).get_flux_sfc_dif().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(grid_cells.x, grid_cells.y, (*fluxes).get_flux_sfc_up().ptr());
+            Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(grid_cells.x, grid_cells.y, grid_cells.z, (*fluxes).get_flux_abs_dif().ptr());
+
+            lw_tod_tot += lw_flux_dn_inc({1, igpt});
+            if (raytrace_gpoint)
+            {
+                raytracer_lw.trace_rays(
+                        igpt,
+                        false, // no independent column
+                        rays_count,//r_pixel,
+                        grid_cells,
+                        grid_d, kn_grid,
+                        z_lev_rt_g,
+                        kn_z_lev_rt_g,
+                        z_lut_rt_g,
+                        kn_z_lut_rt_g,
+                        lut_dz_rt,
+                        zsize_rt,
+                        dynamic_cast<Optical_props_2str_rt&>(*optical_props).get_tau(),
+                        dynamic_cast<Optical_props_2str_rt&>(*optical_props).get_ssa(),
+                        dynamic_cast<Optical_props_2str_rt&>(*cloud_optical_props).get_tau(),
+                        dynamic_cast<Optical_props_2str_rt&>(*cloud_optical_props).get_ssa(),
+                        dynamic_cast<Optical_props_2str_rt&>(*cloud_optical_props).get_g(),
+                        dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_tau(),
+                        dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_ssa(),
+                        dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_g(),
+                        (*sources).get_lay_source(),
+                        (*sources).get_sfc_source(),
+                        emis_sfc_g.subset({{ {band, band}, {1, n_col} }}),
+                        lw_flux_dn_inc({1, igpt}),
+                        fluxes->get_flux_tod_dn(),
+                        fluxes->get_flux_tod_up(),
+                        fluxes->get_flux_sfc_dif(),
+                        fluxes->get_flux_sfc_up(),
+                        fluxes->get_flux_abs_dif());
+
+            Gpt_combine_kernels_cuda_rt::add_from_gpoint(
+                      gd.imax, gd.jmax, rt_flux_tod_dn.ptr(), rt_flux_tod_up.ptr(), rt_flux_sfc_dn.ptr(), rt_flux_sfc_up.ptr(),
+                      fluxes->get_flux_tod_dn().ptr(), fluxes->get_flux_tod_up().ptr(), fluxes->get_flux_sfc_dif().ptr(), fluxes->get_flux_sfc_up().ptr());
+
+            Gpt_combine_kernels_cuda_rt::add_from_gpoint(
+                      n_col, n_lay, rt_flux_abs.ptr(), fluxes->get_flux_abs_dif().ptr());
+            }
+            else
+            {
+                convert_1d_to_rt_output(
+                    n_col, n_lay, grid_cells.z, z_lev_rt_g,
+                    (*fluxes).get_flux_up(),
+                    (*fluxes).get_flux_dn(),
+                    (*fluxes).get_flux_net(),
+                    (*fluxes).get_flux_tod_dn(),
+                    (*fluxes).get_flux_tod_up(),
+                    (*fluxes).get_flux_sfc_dif(),
+                    (*fluxes).get_flux_sfc_up(),
+                    (*fluxes).get_flux_abs_dif());
+
+                            Gpt_combine_kernels_cuda_rt::add_from_gpoint(
+                                      gd.imax, gd.jmax, rt_flux_tod_dn.ptr(), rt_flux_tod_up.ptr(), rt_flux_sfc_dn.ptr(), rt_flux_sfc_up.ptr(),
+                                      fluxes->get_flux_tod_dn().ptr(), fluxes->get_flux_tod_up().ptr(), fluxes->get_flux_sfc_dif().ptr(), fluxes->get_flux_sfc_up().ptr());
+
+                            Gpt_combine_kernels_cuda_rt::add_from_gpoint(
+                      n_col, n_lay, rt_flux_abs.ptr(), fluxes->get_flux_abs_dif().ptr());
+            }
+
+        }
+    }
+}
+#endif
+
+
+#ifdef USECUDA
+template<typename TF>
 void Radiation_rrtmgp_rt<TF>::exec_shortwave(
         Thermo<TF>& thermo, Microphys<TF>& microphys, Timeloop<TF>& timeloop, Stats<TF>& stats,
         Array_gpu<Float,2>& flux_up, Array_gpu<Float,2>& flux_dn, Array_gpu<Float,2>& flux_dn_dir, Array_gpu<Float,2>& flux_net,
         const Array_gpu<Float,2>& t_lay, const Array_gpu<Float,2>& t_lev,
         const Array_gpu<Float,2>& h2o, const Array_gpu<Float,2>& rh,
         const Array_gpu<Float,2>& clwp, const Array_gpu<Float,2>& ciwp,
+        const Array_gpu<Float,2>& rel, const Array_gpu<Float,2>& dei,
         const bool compute_clouds)
 {
     constexpr int n_col_block = 1024;
@@ -1364,16 +1855,6 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave(
     Array_gpu<Float,2> col_dry({n_col, n_lay});
     Gas_optics_rrtmgp_gpu::get_col_dry(col_dry, gas_concs_gpu->get_vmr("h2o"), p_lev.subset({{ {1, n_col}, {1, n_lev} }}));
 
-    // Constants for computation of liquid and ice droplet effective radius
-    const Float sig_g = 1.34;
-    const Float fac = std::exp(std::log(sig_g)*std::log(sig_g)); // no conversion to micron yet.
-
-    const TF Nc0 = microphys.get_Nc0();
-    const TF Ni0 = microphys.get_Ni0();
-
-    const Float four_third_pi_N0_rho_w = (4./3.)*M_PI*Nc0*Constants::rho_w<Float>;
-    const Float four_third_pi_N0_rho_i = (4./3.)*M_PI*Ni0*Constants::rho_i<Float>;
-
     const int block_col = 16;
     const int block_lay = 16;
     const int grid_col  = n_col_block/block_col + (n_col_block%block_col > 0);
@@ -1410,26 +1891,18 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave(
                 toa_src_dummy,
                 col_dry.subset({{ {col_s_in, col_e_in}, {1, n_lay} }}) );
 
-
         if (compute_clouds)
         {
             auto clwp_subset = clwp.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
             auto ciwp_subset = ciwp.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
-            Array_gpu<Float,2> rel({n_col_in, n_lay});
-            Array_gpu<Float,2> rei({n_col_in, n_lay});
-
-            effective_radius_and_ciwp_to_gm2<<<gridGPU_re, blockGPU_re>>>(
-                    rel.ptr(), rei.ptr(),
-                    clwp_subset.ptr(), ciwp_subset.ptr(),
-                    gd.dz_g,
-                    n_col_in, n_lay, gd.kstart,
-                    four_third_pi_N0_rho_w, four_third_pi_N0_rho_i, fac);
+            auto rel_subset = rel.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
+            auto dei_subset = dei.subset({{ {col_s_in, col_e_in}, {1, n_lay} }});
 
             cloud_sw_gpu->cloud_optics(
                     clwp_subset,
                     ciwp_subset,
-                    rel,
-                    rei,
+                    rel_subset,
+                    dei_subset,
                     *cloud_optical_props_subset_in);
 
             if (sw_delta_cloud)
@@ -1465,6 +1938,7 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave(
         Array_gpu<Float,3> gpt_flux_up({n_col_in, n_lev, n_gpt});
         Array_gpu<Float,3> gpt_flux_dn({n_col_in, n_lev, n_gpt});
         Array_gpu<Float,3> gpt_flux_dn_dir({n_col_in, n_lev, n_gpt});
+
 
         rte_sw_gpu.rte_sw(
                 optical_props_subset_in,
@@ -1563,6 +2037,7 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
         const Array_gpu<Float,2>& t_lay, const Array_gpu<Float,2>& t_lev,
         const Array_gpu<Float,2>& h2o, const Array_gpu<Float,2>& rh,
         Array_gpu<Float,2>& clwp, Array_gpu<Float,2>& ciwp,
+        Array_gpu<Float,2>& rel, Array_gpu<Float,2>& dei,
         const bool compute_clouds, const bool run_raytracer)
 {
     auto& gd = grid.get_grid_data();
@@ -1577,7 +2052,7 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
     const Bool top_at_1 = 0;
 
     const Vector<int> grid_cells = {gd.imax, gd.jmax, gd.ktot};
-    const Vector<Float> grid_d = {gd.dx, gd.dy, gd.dz[gd.kstart]};
+    const Vector<Float> grid_d = {gd.dx, gd.dy, zsize_rt / Float(gd.ktot)}; // z only used for constant dz
     const Vector<int> kn_grid = {kngrid_i, kngrid_j, kngrid_k};
 
     // initiate flux & heating rate arrays to 0
@@ -1630,41 +2105,6 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
 
     // Array_gpu<Float,1> toa_src_dummy({n_col});
 
-    // compute cloud eff radius and convert ice/liquid water path to g/m2
-    Array_gpu<Float,2> rel;
-    Array_gpu<Float,2> rei;
-
-    if (compute_clouds)
-    {
-        // Constants for computation of liquid and ice droplet effective radius
-        const Float sig_g = 1.34;
-        const Float fac = std::exp(std::log(sig_g)*std::log(sig_g)); // no conversion to micron yet.
-
-        const TF Nc0 = microphys.get_Nc0();
-        const TF Ni0 = microphys.get_Ni0();
-
-        const Float four_third_pi_N0_rho_w = (4./3.)*M_PI*Nc0*Constants::rho_w<Float>;
-        const Float four_third_pi_N0_rho_i = (4./3.)*M_PI*Ni0*Constants::rho_i<Float>;
-
-        const int block_col = 16;
-        const int block_lay = 16;
-        const int grid_col  = n_col/block_col + (n_col%block_col > 0);
-        const int grid_lay  = n_lay/block_lay + (n_lay%block_lay > 0);
-
-        dim3 gridGPU_re (grid_col, grid_lay, 1);
-        dim3 blockGPU_re (block_col, block_lay, 1);
-
-        rel.set_dims({n_col, n_lay});
-        rei.set_dims({n_col, n_lay});
-
-        effective_radius_and_ciwp_to_gm2<<<gridGPU_re, blockGPU_re>>>(
-                rel.ptr(), rei.ptr(),
-                clwp.ptr(), ciwp.ptr(),
-                gd.dz_g,
-                n_col, n_lay, gd.kstart,
-                four_third_pi_N0_rho_w, four_third_pi_N0_rho_i, fac);
-    }
-
     // main g-point loop
     const Array<int, 2>& band_limits_gpt(this->kdist_sw_rt->get_band_lims_gpoint());
     for (int igpt=1; igpt<=n_gpt; ++igpt)
@@ -1691,6 +2131,10 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                 col_dry);
                 */
 
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_tau().ptr());
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_ssa().ptr());
+        Gas_optics_rrtmgp_kernels_cuda_rt::zero_array(n_col, n_lay, optical_props->get_g().ptr());
+
         // We loop over the gas optics, due to memory constraints
         constexpr int n_col_block = 1<<14; // 2^14
 
@@ -1707,7 +2151,7 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                     p_lay,
                     p_lev,
                     t_lay,
-                    gas_concs,
+                    *gas_concs_gpu,
                     optical_props,
                     toa_src_temp,
                     col_dry);
@@ -1738,7 +2182,8 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                     clwp,
                     ciwp,
                     rel,
-                    rei,
+                    dei,
+                    true, // scattering
                     *cloud_optical_props);
 
             if (sw_delta_cloud)
@@ -1762,6 +2207,7 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                     band,
                     *aerosol_concs_gpu,
                     rh, p_lev,
+                    true, // scattering
                     *aerosol_optical_props);
 
             if (sw_delta_aer)
@@ -1780,11 +2226,10 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
         }
 
         std::unique_ptr<Fluxes_broadband_rt> fluxes =
-                std::make_unique<Fluxes_broadband_rt>(gd.imax, gd.jmax, n_lev);
+                std::make_unique<Fluxes_broadband_rt>(gd.imax, gd.jmax, n_lev, n_lev);
 
         sw_flux_dn_dir_inc_local.fill(sw_flux_dn_dir_inc({1, igpt}));
         sw_flux_dn_dif_inc_local.fill(sw_flux_dn_dif_inc({1, igpt}));
-
         rte_sw_rt.rte_sw(
                 optical_props,
                 top_at_1,
@@ -1803,7 +2248,6 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                   n_col, n_lev, flux_up.ptr(), flux_dn.ptr(), flux_dn_dir.ptr(), flux_net.ptr(),
                   fluxes->get_flux_up().ptr(), fluxes->get_flux_dn().ptr(), fluxes->get_flux_dn_dir().ptr(), fluxes->get_flux_net().ptr());
 
-
         // if we are here during night, it is just for tuning, no need to run ray tracer then
         if (!is_day(this->mu0))
             return;
@@ -1818,10 +2262,18 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
             Array_gpu<Float,3> mie_angs_sub;
 
             const Int qrng_offset = Int(igpt - 1) + this->time_idx * Int(n_gpt);
-            raytracer.trace_rays(
+
+            raytracer_sw.trace_rays(
                     igpt,
+                    false, //no independent column
                     this->rays_per_pixel,
                     grid_cells, grid_d, kn_grid,
+                    z_lev_rt_g,
+                    kn_z_lev_rt_g,
+                    z_lut_rt_g,
+                    kn_z_lut_rt_g,
+                    lut_dz_rt,
+                    zsize_rt,
                     mie_cdfs_sub,
                     mie_angs_sub,
                     dynamic_cast<Optical_props_2str_rt&>(*optical_props).get_tau(),
@@ -1832,9 +2284,13 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
                     dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_tau(),
                     dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_ssa(),
                     dynamic_cast<Optical_props_2str_rt&>(*aerosol_optical_props).get_g(),
-                    rel, sfc_alb_dir.subset({{ {band, band}, {1, n_col} }}), zenith_angle,
+                    rel, sfc_alb_dir_g.subset({{ {band, band}, {1, n_col} }}),
+                    sfc_scat_type_g,
+                    sfc_sigma2_g,
+                    zenith_angle,
                     azimuth_angle,
-                    sw_flux_dn_dir_inc({1,igpt}) * mu0({1}), sw_flux_dn_dif_inc({1,igpt}),
+                    sw_flux_dn_dir_inc({1,igpt}) * mu0({1}),
+                    sw_flux_dn_dif_inc({1,igpt}),
                     fluxes->get_flux_tod_dn(),
                     fluxes->get_flux_tod_up(),
                     fluxes->get_flux_sfc_dir(),
@@ -1853,7 +2309,6 @@ void Radiation_rrtmgp_rt<TF>::exec_shortwave_rt(
 
         }
     }
-    this->time_idx += Int(1);
 }
 #endif
 
@@ -1908,7 +2363,8 @@ void Radiation_rrtmgp_rt<TF>::exec(
         const Float iwp_max = calc_max_nogc(ciwp->fld_g, gd.imax, gd.jmax, gd.ktot);
         Float liwp_max = lwp_max + iwp_max;
 
-        const bool run_raytracer = (liwp_max > 0 || !sw_2str_when_no_clouds) ? true : false;
+        const bool run_raytracer_sw = (liwp_max > 0 || !sw_1d_when_no_clouds) ? sw_shortwave_3d : false;
+        const bool run_raytracer_lw = (liwp_max > 0 || !sw_1d_when_no_clouds) ? sw_longwave_3d : false;
 
         const int nmaxh = gd.imax*gd.jmax*(gd.ktot+1);
         const int ijmax = gd.imax*gd.jmax;
@@ -1922,8 +2378,37 @@ void Radiation_rrtmgp_rt<TF>::exec(
         Array_gpu<Float,2> clwp_a(clwp->fld_g, {gd.imax*gd.jmax, gd.ktot});
         Array_gpu<Float,2> ciwp_a(ciwp->fld_g, {gd.imax*gd.jmax, gd.ktot});
 
-
         const bool compute_clouds = true;
+
+        // compute cloud eff radius and convert ice/liquid water path to g/m2
+        Array_gpu<Float,2> rel({gd.imax*gd.jmax, gd.ktot});
+        Array_gpu<Float,2> dei({gd.imax*gd.jmax, gd.ktot});
+
+        // Constants for computation of liquid and ice droplet effective radius
+        const Float sig_g = 1.34;
+        const Float fac = std::exp(std::log(sig_g)*std::log(sig_g)); // no conversion to micron yet.
+
+        const TF Nc0 = microphys.get_Nc0();
+        const TF Ni0 = microphys.get_Ni0();
+
+        const Float four_third_pi_N0_rho_w = (4./3.)*M_PI*Nc0*Constants::rho_w<Float>;
+        const Float four_third_pi_N0_rho_i = (4./3.)*M_PI*Ni0*Constants::rho_i<Float>;
+
+        const int block_col = 16;
+        const int block_lay = 16;
+        const int grid_lay  = gd.ktot/block_lay + (gd.ktot%block_lay > 0);
+        const int grid_col  = (gd.imax*gd.jmax)/block_col + ((gd.imax*gd.jmax)%block_col > 0);
+
+        dim3 gridGPU_re (grid_col, grid_lay, 1);
+        dim3 blockGPU_re (block_col, block_lay, 1);
+
+        effective_radius_and_ciwp_to_gm2<<<gridGPU_re, blockGPU_re>>>(
+                rel.ptr(), dei.ptr(),
+                clwp_a.ptr(), ciwp_a.ptr(),
+                gd.dz_g,
+                gd.imax*gd.jmax, gd.ktot, gd.kstart,
+                four_third_pi_N0_rho_w, four_third_pi_N0_rho_i, fac);
+
 
         // get aerosol mixing ratios
         if (sw_aerosol && swtimedep_aerosol)
@@ -1950,6 +2435,13 @@ void Radiation_rrtmgp_rt<TF>::exec(
                 Array_gpu<Float,2> flux_dn ({gd.imax*gd.jmax, gd.ktot+1});
                 Array_gpu<Float,2> flux_net({gd.imax*gd.jmax, gd.ktot+1});
 
+                // RT fields.
+                Array_gpu<Float,2> rt_lw_flux_tod_dn({gd.imax,gd.jmax});
+                Array_gpu<Float,2> rt_lw_flux_tod_up({gd.imax,gd.jmax});
+                Array_gpu<Float,2> rt_lw_flux_sfc_dn({gd.imax,gd.jmax});
+                Array_gpu<Float,2> rt_lw_flux_sfc_up({gd.imax,gd.jmax});
+                Array_gpu<Float,3> rt_lw_flux_abs({gd.imax,gd.jmax, gd.ktot});
+
                 set_background_column_longwave(thermo);
 
                 // Copy TOD flux to GPU
@@ -1957,11 +2449,15 @@ void Radiation_rrtmgp_rt<TF>::exec(
                 const int ncolgptsize = n_col * n_gpt * sizeof(Float);
                 cuda_safe_call(cudaMemcpy(lw_flux_dn_inc_g, lw_flux_dn_inc.ptr(), ncolgptsize, cudaMemcpyHostToDevice));
 
-                exec_longwave(
+                exec_longwave_rt(
                         thermo, microphys, timeloop, stats,
                         flux_up, flux_dn, flux_net,
-                        t_lay_a, t_lev_a, t_sfc_a, h2o_a, clwp_a, ciwp_a,
-                        compute_clouds);
+                        rt_lw_flux_tod_dn, rt_lw_flux_tod_up,
+                        rt_lw_flux_sfc_dn, rt_lw_flux_sfc_up,
+                        rt_lw_flux_abs,
+                        t_lay_a, t_lev_a, t_sfc_a, rh_a, h2o_a, clwp_a, ciwp_a,
+                        rel, dei,
+                        compute_clouds, run_raytracer_lw);
                 cuda_check_error();
 
                 if (sw_homogenize_hr_lw)
@@ -1969,17 +2465,35 @@ void Radiation_rrtmgp_rt<TF>::exec(
                     auto thlt = fields.get_tmp_g();
                     cudaMemset(thlt->fld_g, 0, gd.ncells*sizeof(Float));
 
-                    calc_tendency<<<gridGPU_3d, blockGPU_3d>>>(
-                            thlt->fld_g,
-                            flux_up.ptr(), flux_dn.ptr(),
-                            fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
-                            gd.dz_g,
-                            gd.istart, gd.jstart, gd.kstart,
-                            gd.iend, gd.jend, gd.kend,
-                            gd.igc, gd.jgc, gd.kgc,
-                            gd.icells, gd.ijcells,
-                            gd.imax, gd.imax*gd.jmax);
-                    cuda_check_error();
+                    if (run_raytracer_lw)
+                    {
+                        calc_tendency_rt<<<gridGPU_3d, blockGPU_3d>>>(
+                                thlt->fld_g,
+                                rt_lw_flux_abs.ptr(),
+                                fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
+                                gd.dz_g,
+                                gd.istart, gd.jstart, gd.kstart,
+                                gd.iend, gd.jend, gd.kend,
+                                gd.igc, gd.jgc, gd.kgc,
+                                gd.icells, gd.ijcells,
+                                gd.imax, gd.imax*gd.jmax);
+                        cuda_check_error();
+                    }
+                    else
+                    {
+                        calc_tendency<<<gridGPU_3d, blockGPU_3d>>>(
+                                thlt->fld_g,
+                                flux_up.ptr(), flux_dn.ptr(),
+                                fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
+                                gd.dz_g,
+                                gd.istart, gd.jstart, gd.kstart,
+                                gd.iend, gd.jend, gd.kend,
+                                gd.igc, gd.jgc, gd.kgc,
+                                gd.icells, gd.ijcells,
+                                gd.imax, gd.imax*gd.jmax);
+                        cuda_check_error();
+
+                    }
 
                     field3d_operators.calc_mean_profile_g(thlt->fld_mean_g, thlt->fld_g);
 
@@ -1996,29 +2510,61 @@ void Radiation_rrtmgp_rt<TF>::exec(
                 }
                 else
                 {
-                    calc_tendency<<<gridGPU_3d, blockGPU_3d>>>(
-                            fields.sd.at("thlt_rad")->fld_g,
-                            flux_up.ptr(), flux_dn.ptr(),
-                            fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
-                            gd.dz_g,
-                            gd.istart, gd.jstart, gd.kstart,
-                            gd.iend, gd.jend, gd.kend,
-                            gd.igc, gd.jgc, gd.kgc,
-                            gd.icells, gd.ijcells,
-                            gd.imax, gd.imax*gd.jmax);
-                    cuda_check_error();
+                    if (run_raytracer_lw)
+                    {
+                        calc_tendency_rt<<<gridGPU_3d, blockGPU_3d>>>(
+                                fields.sd.at("thlt_rad")->fld_g,
+                                rt_lw_flux_abs.ptr(),
+                                fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
+                                gd.dz_g,
+                                gd.istart, gd.jstart, gd.kstart,
+                                gd.iend, gd.jend, gd.kend,
+                                gd.igc, gd.jgc, gd.kgc,
+                                gd.icells, gd.ijcells,
+                                gd.imax, gd.imax*gd.jmax);
+                        cuda_check_error();
+                    }
+                    else
+                    {
+                        calc_tendency<<<gridGPU_3d, blockGPU_3d>>>(
+                                fields.sd.at("thlt_rad")->fld_g,
+                                flux_up.ptr(), flux_dn.ptr(),
+                                fields.rhoref_g, thermo.get_basestate_fld_g("exner"),
+                                gd.dz_g,
+                                gd.istart, gd.jstart, gd.kstart,
+                                gd.iend, gd.jend, gd.kend,
+                                gd.igc, gd.jgc, gd.kgc,
+                                gd.icells, gd.ijcells,
+                                gd.imax, gd.imax*gd.jmax);
+                        cuda_check_error();
+
+                    }
                 }
 
-                store_surface_fluxes<<<gridGPU_2d, blockGPU_2d>>>(
-                        lw_flux_up_sfc_g, lw_flux_dn_sfc_g,
-                        flux_up.ptr(), flux_dn.ptr(),
-                        gd.istart, gd.iend,
-                        gd.jstart, gd.jend,
-                        gd.igc, gd.jgc,
-                        gd.icells, gd.ijcells,
-                        gd.imax);
-                cuda_check_error();
-
+                if (run_raytracer_lw)
+                {
+                    store_surface_fluxes_rt<<<gridGPU_2d, blockGPU_2d>>>(
+                            lw_flux_up_sfc_g, lw_flux_dn_sfc_g,
+                            rt_lw_flux_sfc_dn.ptr(), rt_lw_flux_sfc_up.ptr(),
+                            gd.istart, gd.iend,
+                            gd.jstart, gd.jend,
+                            gd.igc, gd.jgc,
+                            gd.icells, gd.ijcells,
+                            gd.imax);
+                    cuda_check_error();
+                }
+                else
+                {
+                    store_surface_fluxes<<<gridGPU_2d, blockGPU_2d>>>(
+                            lw_flux_up_sfc_g, lw_flux_dn_sfc_g,
+                            flux_up.ptr(), flux_dn.ptr(),
+                            gd.istart, gd.iend,
+                            gd.jstart, gd.jend,
+                            gd.igc, gd.jgc,
+                            gd.icells, gd.ijcells,
+                            gd.imax);
+                    cuda_check_error();
+                }
                 if (sw_homogenize_sfc_lw)
                 {
                     homogenize(lw_flux_up_sfc_g);
@@ -2038,8 +2584,36 @@ void Radiation_rrtmgp_rt<TF>::exec(
                                 gd.imax, gd.imax*gd.jmax);
                     };
 
+                    auto do_gcs_rt = [&](Field3d<Float>& out, const Array_gpu<Float,3>& in)
+                    {
+                        add_ghost_cells_g<<<gridGPU_3d, blockGPU_3d>>>(
+                                out.fld_g, in.ptr(),
+                                gd.istart, gd.jstart, gd.kstart,
+                                gd.iend, gd.jend, gd.kend,
+                                gd.icells, gd.ijcells,
+                                gd.imax, gd.imax*gd.jmax);
+                    };
+                    auto do_gcs_2d = [&](Float* out, const Array_gpu<Float,2>& in)
+                    {
+                        add_ghost_cells_2d_g<<<gridGPU_3d, blockGPU_3d>>>(
+                                out, in.ptr(),
+                                gd.istart, gd.jstart,
+                                gd.iend, gd.jend,
+                                gd.icells, gd.imax);
+                    };
+
                     do_gcs(*fields.sd.at("lw_flux_up"), flux_up);
                     do_gcs(*fields.sd.at("lw_flux_dn"), flux_dn);
+
+                    if (sw_longwave_3d)
+                    {
+                        do_gcs_rt(*fields.sd.at("lw_heat_rt"), rt_lw_flux_abs);
+
+                        do_gcs_2d(lw_flux_sfc_dn_rt_g, rt_lw_flux_sfc_dn);
+                        do_gcs_2d(lw_flux_sfc_up_rt_g, rt_lw_flux_sfc_up);
+                        do_gcs_2d(lw_flux_tod_dn_rt_g, rt_lw_flux_tod_dn);
+                        do_gcs_2d(lw_flux_tod_up_rt_g, rt_lw_flux_tod_up);
+                    }
 
                     // clear sky
                     if (sw_clear_sky_stats)
@@ -2047,7 +2621,8 @@ void Radiation_rrtmgp_rt<TF>::exec(
                         exec_longwave(
                                 thermo, microphys, timeloop, stats,
                                 flux_up, flux_dn, flux_net,
-                                t_lay_a, t_lev_a, t_sfc_a, h2o_a, clwp_a, ciwp_a,
+                                t_lay_a, t_lev_a, t_sfc_a, h2o_a,
+                                clwp_a, ciwp_a, rel, dei,
                                 !compute_clouds);
 
                         do_gcs(*fields.sd.at("lw_flux_up_clear"), flux_up);
@@ -2131,24 +2706,36 @@ void Radiation_rrtmgp_rt<TF>::exec(
                         cuda_safe_call(cudaMemcpy(sw_flux_dn_dif_inc_g,  sw_flux_dn_dif_inc.ptr(),  ncolgptsize, cudaMemcpyHostToDevice));
                     }
                 }
-
                 if (is_day(this->mu0) || !sw_is_tuned)
                 {
-                    exec_shortwave_rt(
+                    if (run_raytracer_sw)
+                    {
+                        exec_shortwave_rt(
                             thermo, microphys, timeloop, stats,
                             flux_up, flux_dn, flux_dn_dir, flux_net,
                             rt_flux_tod_dn, rt_flux_tod_up, rt_flux_sfc_dir, rt_flux_sfc_dif,
                             rt_flux_sfc_up, rt_flux_abs_dir, rt_flux_abs_dif,
                             t_lay_a, t_lev_a, h2o_a, rh_a, clwp_a, ciwp_a,
-                            compute_clouds, run_raytracer);
-                    cuda_check_error();
+                            rel, dei, compute_clouds, run_raytracer_sw);
+                        cuda_check_error();
+                    }
+                    else
+                    {
+                        exec_shortwave(
+                                thermo, microphys, timeloop, stats,
+                                flux_up, flux_dn, flux_dn_dir, flux_net,
+                                t_lay_a, t_lev_a, h2o_a, rh_a,
+                                clwp_a, ciwp_a, rel, dei,
+                                compute_clouds);
+                        cuda_check_error();
+                    }
 
                     if (sw_homogenize_hr_sw)
                     {
                         auto thlt = fields.get_tmp_g();
                         cudaMemset(thlt->fld_g, 0, gd.ncells*sizeof(Float));
 
-                        if (run_raytracer)
+                        if (run_raytracer_sw)
                         {
                             calc_tendency_rt<<<gridGPU_3d, blockGPU_3d>>>(
                                     thlt->fld_g,
@@ -2191,7 +2778,7 @@ void Radiation_rrtmgp_rt<TF>::exec(
                     }
                     else
                     {
-                        if (run_raytracer)
+                        if (run_raytracer_sw)
                         {
                             calc_tendency_rt<<<gridGPU_3d, blockGPU_3d>>>(
                                     fields.sd.at("thlt_rad")->fld_g,
@@ -2223,7 +2810,7 @@ void Radiation_rrtmgp_rt<TF>::exec(
                         }
                     }
 
-                    if (run_raytracer)
+                    if (run_raytracer_sw)
                     {
                         store_surface_fluxes_rt<<<gridGPU_2d, blockGPU_2d>>>(
                                 sw_flux_up_sfc_g, sw_flux_dn_sfc_g,
@@ -2308,7 +2895,7 @@ void Radiation_rrtmgp_rt<TF>::exec(
                         flux_dn.fill(Float(0.));
                         flux_dn_dir.fill(Float(0.));
                     }
-                    if (!is_day(this->mu0) || !run_raytracer)
+                    if (!is_day(this->mu0) || !run_raytracer_sw)
                     {
                         rt_flux_abs_dir.fill(Float(0.));
                         rt_flux_abs_dif.fill(Float(0.));
@@ -2323,14 +2910,17 @@ void Radiation_rrtmgp_rt<TF>::exec(
                     do_gcs(*fields.sd.at("sw_flux_dn"), flux_dn);
                     do_gcs(*fields.sd.at("sw_flux_dn_dir"), flux_dn_dir);
 
-                    do_gcs_rt(*fields.sd.at("sw_heat_dir_rt"), rt_flux_abs_dir);
-                    do_gcs_rt(*fields.sd.at("sw_heat_dif_rt"), rt_flux_abs_dif);
+                    if (sw_shortwave_3d)
+                    {
+                        do_gcs_rt(*fields.sd.at("sw_heat_dir_rt"), rt_flux_abs_dir);
+                        do_gcs_rt(*fields.sd.at("sw_heat_dif_rt"), rt_flux_abs_dif);
 
-                    do_gcs_2d(sw_flux_sfc_dir_rt_g,rt_flux_sfc_dir);
-                    do_gcs_2d(sw_flux_sfc_dif_rt_g,rt_flux_sfc_dif);
-                    do_gcs_2d(sw_flux_sfc_up_rt_g,rt_flux_sfc_up);
-                    do_gcs_2d(sw_flux_tod_dn_rt_g,rt_flux_tod_dn);
-                    do_gcs_2d(sw_flux_tod_up_rt_g,rt_flux_tod_up);
+                        do_gcs_2d(sw_flux_sfc_dir_rt_g,rt_flux_sfc_dir);
+                        do_gcs_2d(sw_flux_sfc_dif_rt_g,rt_flux_sfc_dif);
+                        do_gcs_2d(sw_flux_sfc_up_rt_g,rt_flux_sfc_up);
+                        do_gcs_2d(sw_flux_tod_dn_rt_g,rt_flux_tod_dn);
+                        do_gcs_2d(sw_flux_tod_up_rt_g,rt_flux_tod_up);
+                    }
 
                     // clear sky
                     if (sw_clear_sky_stats)
@@ -2340,7 +2930,8 @@ void Radiation_rrtmgp_rt<TF>::exec(
                             exec_shortwave(
                                     thermo, microphys, timeloop, stats,
                                     flux_up, flux_dn, flux_dn_dir, flux_net,
-                                    t_lay_a, t_lev_a, h2o_a, rh_a, clwp_a, ciwp_a,
+                                    t_lay_a, t_lev_a, h2o_a, rh_a,
+                                    clwp_a, ciwp_a, rel, dei,
                                     !compute_clouds);
                         }
                         do_gcs(*fields.sd.at("sw_flux_up_clear"), flux_up);
@@ -2367,6 +2958,8 @@ void Radiation_rrtmgp_rt<TF>::exec(
         fields.release_tmp_g(clwp);
         fields.release_tmp_g(ciwp);
     }
+
+    ++this->time_idx;
 
     // Always add the tendency.
     add_tendency<<<gridGPU_3d, blockGPU_3d>>>(
@@ -2439,11 +3032,22 @@ void Radiation_rrtmgp_rt<TF>::clear_device()
     for (auto& it : gasprofs_g)
         cuda_safe_call(cudaFree(it.second));
 
-    cuda_safe_call(cudaFree(sw_flux_sfc_dir_rt_g));
-    cuda_safe_call(cudaFree(sw_flux_sfc_dif_rt_g));
-    cuda_safe_call(cudaFree(sw_flux_sfc_up_rt_g));
-    cuda_safe_call(cudaFree(sw_flux_tod_dn_rt_g));
-    cuda_safe_call(cudaFree(sw_flux_tod_up_rt_g));
+    if (sw_shortwave_3d)
+    {
+        cuda_safe_call(cudaFree(sw_flux_sfc_dir_rt_g));
+        cuda_safe_call(cudaFree(sw_flux_sfc_dif_rt_g));
+        cuda_safe_call(cudaFree(sw_flux_sfc_up_rt_g));
+        cuda_safe_call(cudaFree(sw_flux_tod_dn_rt_g));
+        cuda_safe_call(cudaFree(sw_flux_tod_up_rt_g));
+    }
+
+    if (sw_longwave_3d)
+    {
+        cuda_safe_call(cudaFree(lw_flux_sfc_dn_rt_g));
+        cuda_safe_call(cudaFree(lw_flux_sfc_up_rt_g));
+        cuda_safe_call(cudaFree(lw_flux_tod_dn_rt_g));
+        cuda_safe_call(cudaFree(lw_flux_tod_up_rt_g));
+    }
 
     cuda_safe_call(cudaFree(lw_flux_dn_inc_g));
     cuda_safe_call(cudaFree(sw_flux_dn_dir_inc_g));
@@ -2496,6 +3100,11 @@ void Radiation_rrtmgp_rt<TF>::exec_all_stats(
         save_stats_and_cross(*fields.sd.at("lw_flux_up"), "lw_flux_up", gd.wloc);
         save_stats_and_cross(*fields.sd.at("lw_flux_dn"), "lw_flux_dn", gd.wloc);
 
+        if (sw_longwave_3d)
+        {
+            save_stats_and_cross(*fields.sd.at("lw_heat_rt"), "lw_heat_rt", gd.sloc);
+        }
+
         if (sw_clear_sky_stats)
         {
             save_stats_and_cross(*fields.sd.at("lw_flux_up_clear"), "lw_flux_up_clear", gd.wloc);
@@ -2515,8 +3124,11 @@ void Radiation_rrtmgp_rt<TF>::exec_all_stats(
         save_stats_and_cross(*fields.sd.at("sw_flux_dn"), "sw_flux_dn", gd.wloc);
         save_stats_and_cross(*fields.sd.at("sw_flux_dn_dir"), "sw_flux_dn_dir", gd.wloc);
 
-        save_stats_and_cross(*fields.sd.at("sw_heat_dir_rt"), "sw_heat_dir_rt", gd.sloc);
-        save_stats_and_cross(*fields.sd.at("sw_heat_dif_rt"), "sw_heat_dif_rt", gd.sloc);
+        if (sw_shortwave_3d)
+        {
+            save_stats_and_cross(*fields.sd.at("sw_heat_dir_rt"), "sw_heat_dir_rt", gd.sloc);
+            save_stats_and_cross(*fields.sd.at("sw_heat_dif_rt"), "sw_heat_dif_rt", gd.sloc);
+        }
 
         if (sw_clear_sky_stats)
         {
@@ -2549,33 +3161,70 @@ void Radiation_rrtmgp_rt<TF>::exec_all_stats(
         }
 
         const int nsfcsize = gd.ijcells*sizeof(Float);
-        cuda_safe_call(cudaMemcpy(sw_flux_sfc_dir_rt.data(), sw_flux_sfc_dir_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
-        cuda_safe_call(cudaMemcpy(sw_flux_sfc_dif_rt.data(), sw_flux_sfc_dif_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
-        cuda_safe_call(cudaMemcpy(sw_flux_sfc_up_rt.data(), sw_flux_sfc_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
-        cuda_safe_call(cudaMemcpy(sw_flux_tod_dn_rt.data(), sw_flux_tod_dn_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
-        cuda_safe_call(cudaMemcpy(sw_flux_tod_up_rt.data(), sw_flux_tod_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+
+        if (sw_shortwave_3d)
+        {
+            cuda_safe_call(cudaMemcpy(sw_flux_sfc_dir_rt.data(), sw_flux_sfc_dir_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(sw_flux_sfc_dif_rt.data(), sw_flux_sfc_dif_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(sw_flux_sfc_up_rt.data(), sw_flux_sfc_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(sw_flux_tod_dn_rt.data(), sw_flux_tod_dn_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(sw_flux_tod_up_rt.data(), sw_flux_tod_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+        }
+
+        if (sw_longwave_3d)
+        {
+            cuda_safe_call(cudaMemcpy(lw_flux_sfc_dn_rt.data(), lw_flux_sfc_dn_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(lw_flux_sfc_up_rt.data(), lw_flux_sfc_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(lw_flux_tod_dn_rt.data(), lw_flux_tod_dn_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+            cuda_safe_call(cudaMemcpy(lw_flux_tod_up_rt.data(), lw_flux_tod_up_rt_g, nsfcsize, cudaMemcpyDeviceToHost));
+        }
 
         if (do_stats)
         {
-            stats.calc_stats_2d("sw_flux_sfc_dir_rt", sw_flux_sfc_dir_rt, no_offset);
-            stats.calc_stats_2d("sw_flux_sfc_dif_rt", sw_flux_sfc_dif_rt, no_offset);
-            stats.calc_stats_2d("sw_flux_sfc_up_rt", sw_flux_sfc_up_rt, no_offset);
-            stats.calc_stats_2d("sw_flux_tod_dn_rt", sw_flux_tod_dn_rt, no_offset);
-            stats.calc_stats_2d("sw_flux_tod_up_rt", sw_flux_tod_up_rt, no_offset);
+            if (sw_shortwave_3d)
+            {
+                stats.calc_stats_2d("sw_flux_sfc_dir_rt", sw_flux_sfc_dir_rt, no_offset);
+                stats.calc_stats_2d("sw_flux_sfc_dif_rt", sw_flux_sfc_dif_rt, no_offset);
+                stats.calc_stats_2d("sw_flux_sfc_up_rt", sw_flux_sfc_up_rt, no_offset);
+                stats.calc_stats_2d("sw_flux_tod_dn_rt", sw_flux_tod_dn_rt, no_offset);
+                stats.calc_stats_2d("sw_flux_tod_up_rt", sw_flux_tod_up_rt, no_offset);
+            }
+            if (sw_longwave_3d)
+            {
+                stats.calc_stats_2d("lw_flux_sfc_dn_rt", lw_flux_sfc_dn_rt, no_offset);
+                stats.calc_stats_2d("lw_flux_sfc_up_rt", lw_flux_sfc_up_rt, no_offset);
+                stats.calc_stats_2d("lw_flux_tod_dn_rt", lw_flux_tod_dn_rt, no_offset);
+                stats.calc_stats_2d("lw_flux_tod_up_rt", lw_flux_tod_up_rt, no_offset);
+            }
         }
 
         if (do_cross)
         {
-            if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_dir_rt") != crosslist.end())
-                cross.cross_plane(sw_flux_sfc_dir_rt.data(), no_offset, "sw_flux_sfc_dir_rt", iotime);
-            if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_dif_rt") != crosslist.end())
-                cross.cross_plane(sw_flux_sfc_dif_rt.data(), no_offset, "sw_flux_sfc_dif_rt", iotime);
-            if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_up_rt") != crosslist.end())
-                cross.cross_plane(sw_flux_sfc_up_rt.data(), no_offset, "sw_flux_sfc_up_rt", iotime);
-            if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_tod_dn_rt") != crosslist.end())
-                cross.cross_plane(sw_flux_tod_dn_rt.data(), no_offset, "sw_flux_tod_dn_rt", iotime);
-            if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_tod_up_rt") != crosslist.end())
-                cross.cross_plane(sw_flux_tod_up_rt.data(), no_offset, "sw_flux_tod_up_rt", iotime);
+            if (sw_shortwave_3d)
+            {
+                if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_dir_rt") != crosslist.end())
+                    cross.cross_plane(sw_flux_sfc_dir_rt.data(), no_offset, "sw_flux_sfc_dir_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_dif_rt") != crosslist.end())
+                    cross.cross_plane(sw_flux_sfc_dif_rt.data(), no_offset, "sw_flux_sfc_dif_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_sfc_up_rt") != crosslist.end())
+                    cross.cross_plane(sw_flux_sfc_up_rt.data(), no_offset, "sw_flux_sfc_up_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_tod_dn_rt") != crosslist.end())
+                    cross.cross_plane(sw_flux_tod_dn_rt.data(), no_offset, "sw_flux_tod_dn_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "sw_flux_tod_up_rt") != crosslist.end())
+                    cross.cross_plane(sw_flux_tod_up_rt.data(), no_offset, "sw_flux_tod_up_rt", iotime);
+            }
+
+            if (sw_longwave_3d)
+            {
+                if (std::find(crosslist.begin(), crosslist.end(), "lw_flux_sfc_dn_rt") != crosslist.end())
+                    cross.cross_plane(lw_flux_sfc_dn_rt.data(), no_offset, "lw_flux_sfc_dn_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "lw_flux_sfc_up_rt") != crosslist.end())
+                    cross.cross_plane(lw_flux_sfc_up_rt.data(), no_offset, "lw_flux_sfc_up_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "lw_flux_tod_dn_rt") != crosslist.end())
+                    cross.cross_plane(lw_flux_tod_dn_rt.data(), no_offset, "lw_flux_tod_dn_rt", iotime);
+                if (std::find(crosslist.begin(), crosslist.end(), "lw_flux_tod_up_rt") != crosslist.end())
+                    cross.cross_plane(lw_flux_tod_up_rt.data(), no_offset, "lw_flux_tod_up_rt", iotime);
+            }
         }
     }
 

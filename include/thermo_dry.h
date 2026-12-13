@@ -99,8 +99,8 @@ class Thermo_dry : public Thermo<TF>
                 Field3d<TF>&, const std::string&, const bool);
         void get_buoyancy_surf_g(Field3d<TF>&);
         void get_buoyancy_fluxbot_g(Field3d<TF>&);
-        TF* get_basestate_fld_g(std::string)
-            { throw std::runtime_error("Function get_basestate_fld_g not implemented"); };
+        TF* get_basestate_fld_g(std::string);
+
         void get_radiation_fields_g(Field3d<TF>&, Field3d<TF>&, Field3d<TF>&, Field3d<TF>&, Field3d<TF>&) const
             { throw std::runtime_error("Function get_radiation_fields_g not implemented"); }
         void get_radiation_fields_g(Field3d<TF>&, Field3d<TF>&, Field3d<TF>&, Field3d<TF>&, Field3d<TF>&, Field3d<TF>&) const
@@ -130,6 +130,7 @@ class Thermo_dry : public Thermo<TF>
         bool pressure_is_3d() {return false;};
 
         void update_time_dependent(Timeloop<TF>&);
+        std::vector<std::string>& get_hydrometeorlist() {return hydrometeorlist;};
 
     private:
         using Thermo<TF>::swthermo;
@@ -186,5 +187,7 @@ class Thermo_dry : public Thermo<TF>
         std::unique_ptr<Timedep<TF>> tdep_pbot;
         const std::string tend_name = "buoy";
         const std::string tend_longname = "Buoyancy";
+
+        std::vector<std::string> hydrometeorlist;
 };
 #endif
