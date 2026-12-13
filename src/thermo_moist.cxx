@@ -164,7 +164,7 @@ namespace
         TF p_loc, exn_loc;
 
         // Calculate the ql field
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc)
         for (int k=kstart; k<kend; k++)
         {
             if constexpr (!swphydro_3d)
@@ -284,7 +284,7 @@ namespace
     {
         TF exn_loc, p_loc;
 
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc)
         for (int k=0; k<kcells; k++)
         {
             if constexpr (!swphydro_3d)
@@ -470,7 +470,7 @@ namespace
             }
 
         // Calculate the thv field: interior
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc)
         for (int k=kstart_minus_one+1; k<kend_plus_one-1; k++)
         {
             if constexpr (!swphydro_3d)
@@ -814,7 +814,7 @@ namespace
         TF exn_loc, p_loc, dpg_loc;
         TF exnh_loc, ph_loc;
 
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc, dpg_loc)
         for (int k=kstart; k<kend; ++k)
         {
             if constexpr (!swphydro_3d)
@@ -939,7 +939,7 @@ namespace
         TF exn_loc, p_loc, dpg_loc;
         TF exnh_loc, ph_loc;
 
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc, dpg_loc)
         for (int k=kstart; k<kend; ++k)
         {
             if constexpr (!swphydro_3d)
@@ -1063,7 +1063,7 @@ namespace
         TF p_loc, exn_loc, dpg_loc;
         TF ph_loc, exnh_loc;
 
-        #pragma omp parallel for
+        #pragma omp parallel for private(p_loc, exn_loc, dpg_loc)
         for (int k=kstart; k<kend; ++k)
         {
             if constexpr (!swphydro_3d)
