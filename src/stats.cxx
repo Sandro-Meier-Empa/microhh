@@ -442,15 +442,17 @@ namespace
         }
     }
 
+    // The path is accumulated in double precision: a single precision sum over the full 3D field loses
+    // the contribution of most grid cells.
     template<typename TF>
-    std::pair<TF, int> calc_path(
+    std::pair<double, int> calc_path(
             const TF* const restrict data, const TF* const restrict dz, const TF* const restrict rho,
             const unsigned int* const mask, const unsigned int flag, const int* const nmask,
             const int istart, const int iend, const int jstart, const int jend, const int kstart, const int kend,
             const int jj, const int kk)
     {
         int nmask_proj = 0;
-        TF path = TF(0.);
+        double path = 0.;
 
         for (int j=jstart; j<jend; ++j)
             #pragma ivdep
@@ -473,7 +475,7 @@ namespace
                         const int ijk = i + j*jj + k*kk;
                         if (in_mask<bool>(mask[ijk], flag))
                         {
-                            path += data[ijk]*rho[k]*dz[k];
+                            path += double(data[ijk])*double(rho[k])*double(dz[k]);
                         }
                     }
                 }
@@ -1769,7 +1771,7 @@ void Stats<TF>::calc_stats_path(
         {
             set_flag(flag, nmask, m.second, fld.loc[2]);
 
-            std::pair<TF, int> path = calc_path(
+            std::pair<double, int> path = calc_path(
                     fld.fld.data(), gd.dz.data(),
                     fields.rhoref.data(),
                     mfield.data(), flag, nmask,
@@ -1781,7 +1783,7 @@ void Stats<TF>::calc_stats_path(
             master.sum(&path.first, 1);
             master.sum(&path.second, 1);
 
-            m.second.tseries.at(name).data = path.first / path.second;
+            m.second.tseries.at(name).data = static_cast<TF>(path.first / path.second);
         }
     }
 }
