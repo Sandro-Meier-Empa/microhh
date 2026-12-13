@@ -70,6 +70,8 @@ class Pres_2 : public Pres<TF>
         using Pres<TF>::make_cufft_plan;
         using Pres<TF>::fft_forward;
         using Pres<TF>::fft_backward;
+        using Pres<TF>::dct_forward;
+        using Pres<TF>::dct_backward;
 
         cuda_vector<TF> bmati_g;
         cuda_vector<TF> bmatj_g;

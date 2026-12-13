@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <iostream>
 #include <cmath>
+#include <vector>
+#include <algorithm>
 #include <stdlib.h>
 #include "grid.h"
 #include "fields.h"
@@ -66,6 +68,18 @@ void Buffer<TF>::prepare_device()
         for (int k=bufferkstarth; k<gd.kend; k++)
             tmp->fld_mean[k] = sigma * pow((gd.zh[k]-zstart)*zsizebufi, beta);
         cuda_safe_call(cudaMemcpy(sigma_zh, tmp->fld_mean.data(), nmemsize, cudaMemcpyHostToDevice));
+
+        if (swupdate && swupdate_local)
+        {
+            // Same expression as `calc_buffer_local()` on the CPU, also used for `w`.
+            const TF zsizebuf = gd.zsize - zstart;
+            std::vector<TF> sigmaz(gd.kcells, TF(0));
+            for (int k=std::min(bufferkstart, bufferkstarth); k<gd.kend; ++k)
+                sigmaz[k] = sigma*std::pow((gd.z[k]-zstart)/zsizebuf, beta);
+
+            sigma_z_local.allocate(gd.kcells);
+            cuda_safe_call(cudaMemcpy(sigma_z_local, sigmaz.data(), nmemsize, cudaMemcpyHostToDevice));
+        }
     }
 }
 
@@ -98,7 +112,35 @@ void Buffer<TF>::exec(Stats<TF>& stats)
                 gd.jstride,
                 gd.kstride};
 
-        if (swupdate)
+        if (swupdate && swupdate_local)
+        {
+            // Buffer local to a 49 grid point mean.
+            launch_grid_kernel<Buffer_kernels::buffer_local_g<TF>>(
+                    grid_layout_full,
+                    fields.mt.at("u")->fld_g.view(),
+                    fields.mp.at("u")->fld_g,
+                    sigma_z_local);
+
+            launch_grid_kernel<Buffer_kernels::buffer_local_g<TF>>(
+                    grid_layout_full,
+                    fields.mt.at("v")->fld_g.view(),
+                    fields.mp.at("v")->fld_g,
+                    sigma_z_local);
+
+            launch_grid_kernel<Buffer_kernels::buffer_local_g<TF>>(
+                    grid_layout_half,
+                    fields.mt.at("w")->fld_g.view(),
+                    fields.mp.at("w")->fld_g,
+                    sigma_z_local);
+
+            for (auto& it : fields.sp)
+                launch_grid_kernel<Buffer_kernels::buffer_local_g<TF>>(
+                        grid_layout_full,
+                        fields.st.at(it.first)->fld_g.view(),
+                        fields.sp.at(it.first)->fld_g,
+                        sigma_z_local);
+        }
+        else if (swupdate)
         {
             launch_grid_kernel<Buffer_kernels::buffer_g<TF>>(
                     grid_layout_full,

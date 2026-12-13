@@ -48,5 +48,31 @@ namespace Buffer_kernels
             at[ijk] -= sigma_z[k] * (a[ijk]-abuf[k]);
         }
     };
+
+    // Nudge towards the local mean over 7x7 grid points (`swupdate_local`); same summation order as on the CPU.
+    template<typename TF>
+    struct buffer_local_g
+    {
+        DEFINE_GRID_KERNEL("buffer::buffer_local_g", 0)
+
+        template <typename Level>
+        CUDA_DEVICE
+        void operator()(
+                Grid_layout g, const int i, const int j, const int k, const Level level,
+                TF* const __restrict__ at,
+                const TF* const __restrict__ a,
+                const TF* const __restrict__ sigma_z)
+        {
+            const int ijk = g(i, j, k);
+
+            TF abuf = TF(0.);
+            for (int jc=-3; jc<4; ++jc)
+                for (int ic=-3; ic<4; ++ic)
+                    abuf += a[ijk + ic*g.istride + jc*g.jstride];
+            abuf /= TF(49.);
+
+            at[ijk] -= sigma_z[k] * (a[ijk]-abuf);
+        }
+    };
 }
 #endif // BUFFER_KERNELS_CUH

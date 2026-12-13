@@ -811,6 +811,10 @@ Boundary_lateral<TF>::Boundary_lateral(
                 "boundary_lateral", "recycle_list", "", std::vector<std::string>());
             tau_recycle = inputin.get_item<TF>("boundary_lateral", "tau_recycle", "");
             recycle_offset = inputin.get_item<int>("boundary_lateral", "recycle_offset", "");
+
+            #ifdef USECUDA
+            throw std::runtime_error("Turbulence recycling (sw_recycle) is not (yet) implemented on the GPU");
+            #endif
         }
 
         //sw_recycle = inputin.get_item<bool>("boundary_lateral", "sw_recycle", "", false);
@@ -1305,6 +1309,7 @@ unsigned long Boundary_lateral<TF>::get_time_limit(unsigned long itime)
 }
 
 
+#ifndef USECUDA
 template <typename TF>
 void Boundary_lateral<TF>::set_ghost_cells(
         Timeloop<TF>& timeloop)
@@ -1601,6 +1606,7 @@ void Boundary_lateral<TF>::exec_lateral_sponge(
         stats.calc_tend(*fields.at.at(fld), tend_name);
     }
 }
+#endif
 
 
 template <typename TF>
@@ -1682,11 +1688,19 @@ void Boundary_lateral<TF>::update_time_dependent(
                         + " cm/s @ t= " + std::to_string(next_index*loadfreq) + " sec.";
                 master.print_message(message2);
             }
+
+            #ifdef USECUDA
+            upload_timedep_g();
+            #endif
         }
     }
 
     // Interpolate LBCs and w_top to current time.
     const TF f0 = TF(1) - ((itime - prev_itime) / TF(iloadtime));
+
+    #ifdef USECUDA
+    interpolate_timedep_g(f0);
+    #else
     const TF f1 = TF(1) - f0;
 
     // Interpolate mean domain top velocity
@@ -1752,6 +1766,7 @@ void Boundary_lateral<TF>::update_time_dependent(
                     gd.kcells * (gd.jgc+n_sponge) * gd.icells,
                     f0);
     }
+    #endif
 }
 
 

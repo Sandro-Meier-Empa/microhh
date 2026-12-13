@@ -483,6 +483,11 @@ Force<TF>::Force(Master& masterin, Grid<TF>& gridin, Fields<TF>& fieldsin, Input
         throw std::runtime_error("Invalid option for \"swlspres\"");
     }
 
+    #ifdef USECUDA
+    if (swrotation_2d || swlspres == Large_scale_pressure_type::Geo_wind_3d)
+        throw std::runtime_error("swrotation_2d and swlspres=geo3d are not (yet) implemented on the GPU");
+    #endif
+
     // Large-scale tendencies due to advection and other processes.
     if (swls_in == "0")
         swls = Large_scale_tendency_type::Disabled;

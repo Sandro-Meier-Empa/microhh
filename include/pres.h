@@ -70,6 +70,11 @@ class Pres
         void fft_forward (TF*, TF*, TF*);
         void fft_backward(TF*, TF*, TF*);
 
+        // Cosine transforms (FFTW REDFT10 forward / REDFT01 backward) for open lateral BCs,
+        // computed with the same cuFFT plans as the periodic FFTs.
+        void dct_forward (TF*, TF*, TF*);
+        void dct_backward(TF*, TF*, TF*);
+
         bool FFT_per_slice;
         bool force_FFT_per_slice;
 

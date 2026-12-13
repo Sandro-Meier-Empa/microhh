@@ -1408,6 +1408,11 @@ Thermo_moist<TF>::Thermo_moist(
     // Option for 3D hydrostatic pressure, calculated from 2D pressure @ TOD.
     swphydro_3d = inputin.get_item<bool>("thermo", "swphydro_3d", "", false);
 
+    #ifdef USECUDA
+    if (swphydro_3d)
+        throw std::runtime_error("swphydro_3d is not (yet) implemented on the GPU");
+    #endif
+
     if (swphydro_3d)
     {
         swtimedep_phydro_3d = inputin.get_item<bool>("thermo", "swtimedepphydro_3d", "", false);

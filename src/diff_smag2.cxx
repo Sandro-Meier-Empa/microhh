@@ -369,6 +369,11 @@ Diff_smag2<TF>::Diff_smag2(Master& masterin, Grid<TF>& gridin, Fields<TF>& field
     sw_mason = inputin.get_item<bool>("diff", "swmason", "", true);
     sw_anisotropic = inputin.get_item<bool>("diff", "swanisotropic", "", false);
 
+    #ifdef USECUDA
+    if (sw_anisotropic)
+        throw std::runtime_error("swanisotropic is not (yet) implemented on the GPU");
+    #endif
+
     if (sw_anisotropic)
     {
         mlen0_h = inputin.get_item<TF>("diff", "mlen0_h", "");

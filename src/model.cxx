@@ -700,6 +700,7 @@ void Model<TF>::prepare_gpu()
     aerosol   ->prepare_device();
     source    ->prepare_device();
     chemistry ->prepare_device();
+    lbc       ->prepare_device();
 
     // Prepare pressure last, for memory check
     pres     ->prepare_device();
@@ -723,6 +724,7 @@ void Model<TF>::clear_gpu()
     canopy   ->clear_device();
     aerosol  ->clear_device();
     chemistry->clear_device();
+    lbc      ->clear_device();
 
     // Clear pressure last, for memory check
     pres     ->clear_device();

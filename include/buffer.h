@@ -88,6 +88,7 @@ class Buffer
         std::map<std::string, cuda_vector<TF>> bufferprofs_g; ///< Map containing the buffer profiles at GPU.
         cuda_vector<TF> sigma_z;
         cuda_vector<TF> sigma_zh;
+        cuda_vector<TF> sigma_z_local; ///< Buffer factor of `swupdate_local` (full levels for all fields, as on the CPU).
 
         const std::string tend_name = "damp";
         const std::string tend_longname = "Damping";

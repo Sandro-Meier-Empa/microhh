@@ -448,6 +448,20 @@ void Subdomain<TF>::save_bcs(
         return err;
     };
 
+    #ifdef USECUDA
+    // The NN interpolation runs on the host: copy the prognostic fields from the GPU first.
+    const bool save_lbc_now = timeloop.get_itime() % convert_to_itime(savetime_bcs) == 0;
+    const bool save_buffer_now = sw_save_buffer && timeloop.get_itime() % convert_to_itime(savetime_buffer) == 0;
+
+    if (save_lbc_now || save_buffer_now)
+    {
+        // The statistics and restart tasks of the model read the host fields: wait until they are done.
+        #pragma omp taskwait
+
+        for (auto& fld : fields.ap)
+            fields.backward_field_device_3d(fld.second->fld.data(), fld.second->fld_g);
+    }
+    #endif
 
     if (timeloop.get_itime() % convert_to_itime(savetime_bcs) == 0)
     {

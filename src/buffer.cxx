@@ -185,8 +185,8 @@ Buffer<TF>::Buffer(Master& masterin, Grid<TF>& gridin, Fields<TF>& fieldsin, Inp
             loadfreq = inputin.get_item<int>("buffer", "loadfreq", "");
 
         #ifdef USECUDA
-        if (swbuffer_3d || swupdate_local)
-            throw std::runtime_error("swbuffer_3d and swupdate_local are not (yet) supported on the GPU");
+        if (swbuffer_3d)
+            throw std::runtime_error("swbuffer_3d is not (yet) implemented on the GPU");
         #endif
     }
 

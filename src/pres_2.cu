@@ -215,6 +215,39 @@ namespace
                     + (rhorefh[k+1]*w[ijk+kk]-rhorefh[k]*w[ijk])*dzi[k];
         }
     }
+
+    // Open lateral BCs: zero tendency of the normal velocity at a lateral boundary face.
+    // `a` runs along the face, (di, dj) is the stride along it, `ijk0` the first face point.
+    template<typename TF> __global__
+    void set_face_zero_g(
+            TF* __restrict__ fld,
+            const int ijk0, const int da, const int na,
+            const int kk, const int kmax)
+    {
+        const int a = blockIdx.x*blockDim.x + threadIdx.x;
+        const int k = blockIdx.y;
+
+        if (a < na && k < kmax)
+            fld[ijk0 + a*da + k*kk] = TF(0);
+    }
+
+    // Open lateral BCs: Neumann (zero gradient) pressure, `p[ijk0+a*da+k*kk+offset] = p[ijk0+a*da+k*kk]`.
+    template<typename TF> __global__
+    void set_face_neumann_g(
+            TF* __restrict__ fld,
+            const int ijk0, const int da, const int na,
+            const int offset,
+            const int kk, const int kmax)
+    {
+        const int a = blockIdx.x*blockDim.x + threadIdx.x;
+        const int k = blockIdx.y;
+
+        if (a < na && k < kmax)
+        {
+            const int ijk = ijk0 + a*da + k*kk;
+            fld[ijk + offset] = fld[ijk];
+        }
+    }
 } // End namespace.
 
 #ifdef USECUDA
@@ -304,6 +337,33 @@ void Pres_2<TF>::exec(double dt, Stats<TF>& stats)
     boundary_cyclic.exec_g(fields.mt.at("v")->fld_g);
     boundary_cyclic.exec_g(fields.mt.at("w")->fld_g);
 
+    auto& md = master.get_MPI_data();
+    const int nthreads_face = 128;
+
+    // Launch a kernel over one lateral face (all interior points along the face, all interior levels).
+    auto launch_face = [&](auto kernel, TF* fld, const int ijk0, const int da, const int na, auto... args)
+    {
+        dim3 grid_face(na/nthreads_face + (na%nthreads_face > 0), gd.kmax);
+        kernel<<<grid_face, nthreads_face>>>(fld, ijk0, da, na, args..., gd.ijcells, gd.kmax);
+        cuda_check_error();
+    };
+
+    if (sw_openbc)
+    {
+        const int k0 = gd.kstart*gd.ijcells;
+        TF* ut = fields.mt.at("u")->fld_g;
+        TF* vt = fields.mt.at("v")->fld_g;
+
+        if (md.mpicoordx == 0)
+            launch_face(set_face_zero_g<TF>, ut, gd.istart + gd.jstart*gd.icells + k0, gd.icells, gd.jmax);
+        if (md.mpicoordx == md.npx-1)
+            launch_face(set_face_zero_g<TF>, ut, gd.iend   + gd.jstart*gd.icells + k0, gd.icells, gd.jmax);
+        if (md.mpicoordy == 0)
+            launch_face(set_face_zero_g<TF>, vt, gd.istart + gd.jstart*gd.icells + k0, 1, gd.imax);
+        if (md.mpicoordy == md.npy-1)
+            launch_face(set_face_zero_g<TF>, vt, gd.istart + gd.jend  *gd.icells + k0, 1, gd.imax);
+    }
+
     launch_grid_kernel<Pres_2_kernels::pres_in_g<TF>>(
             grid_layout_nogc,
             fields.sd.at("p")->fld_g.view(),
@@ -321,7 +381,10 @@ void Pres_2<TF>::exec(double dt, Stats<TF>& stats)
             gd.icells, gd.ijcells,
             gd.istart, gd.jstart, gd.kstart);
 
-    fft_forward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
+    if (sw_openbc)
+        dct_forward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
+    else
+        fft_forward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
 
     launch_grid_kernel<Pres_2_kernels::solve_in_g<TF>>(
             grid_layout_nogc,
@@ -343,7 +406,10 @@ void Pres_2<TF>::exec(double dt, Stats<TF>& stats)
             tmp1->fld_g.view(),
             gd.kmax);
 
-    fft_backward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
+    if (sw_openbc)
+        dct_backward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
+    else
+        fft_backward(fields.sd.at("p")->fld_g, tmp1->fld_g, tmp2->fld_g);
 
     cuda_safe_call(cudaMemcpy(tmp1->fld_g, fields.sd.at("p")->fld_g, gd.ncells*sizeof(TF), cudaMemcpyDeviceToDevice));
 
@@ -355,6 +421,22 @@ void Pres_2<TF>::exec(double dt, Stats<TF>& stats)
             gd.icells, gd.ijcells);
 
     boundary_cyclic.exec_g(fields.sd.at("p")->fld_g);
+
+    if (sw_openbc)
+    {
+        // Neumann pressure BCs at the open lateral boundaries.
+        const int k0 = gd.kstart*gd.ijcells;
+        TF* p = fields.sd.at("p")->fld_g;
+
+        if (md.mpicoordx == 0)
+            launch_face(set_face_neumann_g<TF>, p, gd.istart + gd.jstart*gd.icells + k0, gd.icells, gd.jmax, -1);
+        if (md.mpicoordx == md.npx-1)
+            launch_face(set_face_neumann_g<TF>, p, gd.iend-1 + gd.jstart*gd.icells + k0, gd.icells, gd.jmax, +1);
+        if (md.mpicoordy == 0)
+            launch_face(set_face_neumann_g<TF>, p, gd.istart + gd.jstart*gd.icells + k0, 1, gd.imax, -gd.icells);
+        if (md.mpicoordy == md.npy-1)
+            launch_face(set_face_neumann_g<TF>, p, gd.istart + (gd.jend-1)*gd.icells + k0, 1, gd.imax, +gd.icells);
+    }
 
     launch_grid_kernel<Pres_2_kernels::pres_out_g<TF>>(
             grid_layout_int,

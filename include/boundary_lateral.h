@@ -30,6 +30,10 @@
 #include "master.h"
 #include "grid.h"
 
+#ifdef USECUDA
+#include "cuda_buffer.h"
+#endif
+
 class Master;
 class Input;
 template<typename> class Grid;
@@ -42,6 +46,11 @@ enum class Lbc_location {West, East, South, North};
 
 template<typename TF>
 using Lbc_map = std::map<std::string, std::vector<TF>>;
+
+#ifdef USECUDA
+template<typename TF>
+using Lbc_map_g = std::map<std::string, cuda_vector<TF>>;
+#endif
 
 
 template<typename TF>
@@ -57,6 +66,11 @@ class Boundary_lateral
         void exec_lateral_sponge(Stats<TF>&);
         void update_time_dependent(Timeloop<TF>&, const bool pres_fix=false);
         unsigned long get_time_limit(unsigned long);
+
+        #ifdef USECUDA
+        void prepare_device();
+        void clear_device();
+        #endif
 
     private:
         Master& master;
@@ -119,6 +133,20 @@ class Boundary_lateral
         std::vector<TF> w_top_2d;
         std::vector<TF> w_top_2d_prev;
         std::vector<TF> w_top_2d_next;
+
+        #ifdef USECUDA
+        // Device copies of the (current, previous and next) LBCs and `w_top`.
+        Lbc_map_g<TF> lbc_w_g, lbc_e_g, lbc_s_g, lbc_n_g;
+        Lbc_map_g<TF> lbc_w_prev_g, lbc_e_prev_g, lbc_s_prev_g, lbc_n_prev_g;
+        Lbc_map_g<TF> lbc_w_next_g, lbc_e_next_g, lbc_s_next_g, lbc_n_next_g;
+
+        cuda_vector<TF> w_top_2d_g;
+        cuda_vector<TF> w_top_2d_prev_g;
+        cuda_vector<TF> w_top_2d_next_g;
+
+        void upload_timedep_g();
+        void interpolate_timedep_g(const TF);
+        #endif
 
         const std::string tend_name = "lbc_sponge";
         const std::string tend_longname = "Lateral sponge layer";
