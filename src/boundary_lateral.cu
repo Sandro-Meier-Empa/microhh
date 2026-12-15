@@ -245,6 +245,69 @@ namespace
     }
 
 
+    // Diffusion normal to the lateral boundaries in the `n_filter` cells next to them, where the flow leaves
+    // the domain (see the CPU kernel).
+    template<typename TF> __global__
+    void lateral_filter_g(
+            TF* const __restrict__ at,
+            const TF* const __restrict__ a,
+            const TF* const __restrict__ u,
+            const TF* const __restrict__ v,
+            const TF c_filter,
+            const int n_filter,
+            const TF dxi, const TF dyi,
+            const bool west, const bool east,
+            const bool south, const bool north,
+            const int istart_fld, const int jstart_fld,
+            const int istart, const int iend,
+            const int jstart, const int jend,
+            const int kstart, const int kend,
+            const int icells, const int ijcells)
+    {
+        const int i = blockIdx.x*blockDim.x + threadIdx.x + istart_fld;
+        const int j = blockIdx.y*blockDim.y + threadIdx.y + jstart_fld;
+        const int k = blockIdx.z + kstart;
+
+        if (i >= iend || j >= jend || k >= kend)
+            return;
+
+        // Rate along x from the west and east edges, along y from the south and north edges.
+        TF rate_x = TF(0);
+        TF rate_y = TF(0);
+
+        if (west && i-istart < n_filter)
+        {
+            const TF u_out = -u[istart + j*icells + k*ijcells];
+            rate_x = fmax(rate_x, u_out * dxi * TF(n_filter-(i-istart)));
+        }
+        if (east && iend-1-i < n_filter)
+        {
+            const TF u_out = u[iend + j*icells + k*ijcells];
+            rate_x = fmax(rate_x, u_out * dxi * TF(n_filter-(iend-1-i)));
+        }
+        if (south && j-jstart < n_filter)
+        {
+            const TF v_out = -v[i + jstart*icells + k*ijcells];
+            rate_y = fmax(rate_y, v_out * dyi * TF(n_filter-(j-jstart)));
+        }
+        if (north && jend-1-j < n_filter)
+        {
+            const TF v_out = v[i + jend*icells + k*ijcells];
+            rate_y = fmax(rate_y, v_out * dyi * TF(n_filter-(jend-1-j)));
+        }
+
+        if (rate_x <= TF(0) && rate_y <= TF(0))
+            return;
+
+        const int ijk = i + j*icells + k*ijcells;
+        const TF fx = c_filter * rate_x / TF(n_filter);
+        const TF fy = c_filter * rate_y / TF(n_filter);
+
+        at[ijk] += fx * (a[ijk-1] + a[ijk+1] - TF(2)*a[ijk])
+                 + fy * (a[ijk-icells] + a[ijk+icells] - TF(2)*a[ijk]);
+    }
+
+
     template<typename TF> __device__
     TF diffusion_3x3x3_g(
         const TF* const __restrict__ fld,
@@ -717,11 +780,58 @@ template <typename TF>
 void Boundary_lateral<TF>::exec_lateral_sponge(
         Stats<TF>& stats)
 {
-    if (!sw_openbc or !sw_sponge)
+    if (!sw_openbc)
         return;
 
     auto& gd = grid.get_grid_data();
     auto& md = master.get_MPI_data();
+
+    if (n_filter > 0)
+    {
+        const bool west  = (md.mpicoordx == 0);
+        const bool east  = (md.mpicoordx == md.npx-1);
+        const bool south = (md.mpicoordy == 0);
+        const bool north = (md.mpicoordy == md.npy-1);
+
+        const int blocki = gd.ithread_block;
+        const int blockj = gd.jthread_block;
+
+        auto filter_wrapper = [&](const std::string& name)
+        {
+            // `u` at `istart` and `v` at `jstart` are on the boundary, and are set by the LBCs.
+            const int istart = (name == "u" && west)  ? gd.istart+1 : gd.istart;
+            const int jstart = (name == "v" && south) ? gd.jstart+1 : gd.jstart;
+            const int kstart = (name == "w") ? gd.kstart+1 : gd.kstart;
+
+            dim3 grid_gpu(ceil_div(gd.iend-istart, blocki), ceil_div(gd.jend-jstart, blockj), gd.kend-kstart);
+            dim3 block_gpu(blocki, blockj, 1);
+
+            lateral_filter_g<TF><<<grid_gpu, block_gpu>>>(
+                    fields.at.at(name)->fld_g,
+                    fields.ap.at(name)->fld_g,
+                    fields.mp.at("u")->fld_g,
+                    fields.mp.at("v")->fld_g,
+                    c_filter, n_filter,
+                    gd.dxi, gd.dyi,
+                    west, east, south, north,
+                    istart, jstart,
+                    gd.istart, gd.iend,
+                    gd.jstart, gd.jend,
+                    kstart, gd.kend,
+                    gd.icells, gd.ijcells);
+            cuda_check_error();
+        };
+
+        filter_wrapper("u");
+        filter_wrapper("v");
+        filter_wrapper("w");
+
+        for (auto& fld : slist)
+            filter_wrapper(fld);
+    }
+
+    if (!sw_sponge)
+        return;
 
     // n runs from 1 (or 2) to n_sponge.
     const int nthreads_n = nthreads_b;

@@ -97,6 +97,10 @@ class Boundary_lateral
         TF tau_sponge;
         TF w_diff;
 
+        // Outflow filter zone: horizontal diffusion next to the lateral boundaries where the flow leaves the domain.
+        int n_filter = 0;
+        TF c_filter = 0;
+
         // Turbulence recycling.
         std::map<Lbc_location, bool> sw_recycle;
         std::vector<std::string> recycle_list;

@@ -760,6 +760,73 @@ namespace
             }
     }
 
+    // Diffusion normal to the lateral boundaries in the `n_filter` cells next to them, where the flow leaves
+    // the domain. The rate (1/s) is `c_filter * u_out / dx` in the cell at the boundary, with `u_out` the
+    // outward velocity through the nearest boundary face, and decreases linearly to zero at `n_filter` cells.
+    // With a time step at the CFL limit, rate * dt <= c_filter * cflmax. Advection and SGS diffusion use part of
+    // the stability range of the time scheme: the limit of rate * dt for RK4 with 2i62 is about 0.55 at
+    // cflmax = 1.5 and dnmax = 0.4 (linear analysis).
+    template<typename TF>
+    void lateral_filter_kernel(
+            TF* const restrict at,
+            const TF* const restrict a,
+            const TF* const restrict u,
+            const TF* const restrict v,
+            const TF c_filter,
+            const int n_filter,
+            const TF dxi, const TF dyi,
+            const bool west, const bool east,
+            const bool south, const bool north,
+            const int istart_fld, const int jstart_fld,
+            const int istart, const int iend,
+            const int jstart, const int jend,
+            const int kstart, const int kend,
+            const int icells, const int ijcells)
+    {
+        const int ii = 1;
+        const int jj = icells;
+
+        for (int k=kstart; k<kend; ++k)
+            for (int j=jstart_fld; j<jend; ++j)
+                for (int i=istart_fld; i<iend; ++i)
+                {
+                    // Rate along x from the west and east edges, along y from the south and north edges.
+                    TF rate_x = TF(0);
+                    TF rate_y = TF(0);
+
+                    if (west && i-istart < n_filter)
+                    {
+                        const TF u_out = -u[istart + j*jj + k*ijcells];
+                        rate_x = std::max(rate_x, u_out * dxi * TF(n_filter-(i-istart)));
+                    }
+                    if (east && iend-1-i < n_filter)
+                    {
+                        const TF u_out = u[iend + j*jj + k*ijcells];
+                        rate_x = std::max(rate_x, u_out * dxi * TF(n_filter-(iend-1-i)));
+                    }
+                    if (south && j-jstart < n_filter)
+                    {
+                        const TF v_out = -v[i + jstart*jj + k*ijcells];
+                        rate_y = std::max(rate_y, v_out * dyi * TF(n_filter-(j-jstart)));
+                    }
+                    if (north && jend-1-j < n_filter)
+                    {
+                        const TF v_out = v[i + jend*jj + k*ijcells];
+                        rate_y = std::max(rate_y, v_out * dyi * TF(n_filter-(jend-1-j)));
+                    }
+
+                    if (rate_x <= TF(0) && rate_y <= TF(0))
+                        continue;
+
+                    const int ijk = i + j*jj + k*ijcells;
+                    const TF fx = c_filter * rate_x / TF(n_filter);
+                    const TF fy = c_filter * rate_y / TF(n_filter);
+
+                    at[ijk] += fx * (a[ijk-ii] + a[ijk+ii] - TF(2)*a[ijk])
+                             + fy * (a[ijk-jj] + a[ijk+jj] - TF(2)*a[ijk]);
+                }
+    }
+
     template<typename TF>
     bool is_equal(const TF a, const TF b)
     {
@@ -799,6 +866,17 @@ Boundary_lateral<TF>::Boundary_lateral(
             tau_sponge = inputin.get_item<TF>("boundary_lateral", "tau_sponge", "", 60);
             w_diff = inputin.get_item<TF>("boundary_lateral", "w_diff", "", 0.0033);
         }
+
+        // Outflow filter zone: diffusion normal to the boundary in the `n_filter` cells next to the lateral
+        // boundaries, where the boundary-normal velocity points out of the domain. It damps the grid-scale
+        // waves that a centered advection scheme generates at an outflow boundary and sends upstream. The
+        // diffusivity is `c_filter * u_out * dx` at the boundary (c = 0.5 turns centered advection into
+        // first-order upwind) and decreases linearly to zero over `n_filter` cells. It uses no boundary data
+        // and is independent of `n_sponge`. Use `c_filter = 0.3 / cflmax` (tested with RK4 and 2i62); the
+        // linear stability limit of `c_filter * cflmax` is about 0.55 at cflmax = 1.5 and dnmax = 0.4.
+        n_filter = inputin.get_item<int>("boundary_lateral", "n_filter", "", 0);
+        if (n_filter > 0)
+            c_filter = inputin.get_item<TF>("boundary_lateral", "c_filter", "");
 
         // Turbulence recycling.
         sw_recycle[Lbc_location::North] = inputin.get_item<bool>("boundary_lateral", "sw_recycle", "north", false);
@@ -1456,11 +1534,51 @@ template <typename TF>
 void Boundary_lateral<TF>::exec_lateral_sponge(
         Stats<TF>& stats)
 {
-    if (!sw_openbc or !sw_sponge)
+    if (!sw_openbc)
         return;
 
     auto& gd = grid.get_grid_data();
     auto& md = master.get_MPI_data();
+
+    if (n_filter > 0)
+    {
+        const bool west  = (md.mpicoordx == 0);
+        const bool east  = (md.mpicoordx == md.npx-1);
+        const bool south = (md.mpicoordy == 0);
+        const bool north = (md.mpicoordy == md.npy-1);
+
+        auto filter_wrapper = [&](const std::string& name)
+        {
+            // `u` at `istart` and `v` at `jstart` are on the boundary, and are set by the LBCs.
+            const int istart = (name == "u" && west)  ? gd.istart+1 : gd.istart;
+            const int jstart = (name == "v" && south) ? gd.jstart+1 : gd.jstart;
+            const int kstart = (name == "w") ? gd.kstart+1 : gd.kstart;
+
+            lateral_filter_kernel(
+                    fields.at.at(name)->fld.data(),
+                    fields.ap.at(name)->fld.data(),
+                    fields.mp.at("u")->fld.data(),
+                    fields.mp.at("v")->fld.data(),
+                    c_filter, n_filter,
+                    gd.dxi, gd.dyi,
+                    west, east, south, north,
+                    istart, jstart,
+                    gd.istart, gd.iend,
+                    gd.jstart, gd.jend,
+                    kstart, gd.kend,
+                    gd.icells, gd.ijcells);
+        };
+
+        filter_wrapper("u");
+        filter_wrapper("v");
+        filter_wrapper("w");
+
+        for (auto& fld : slist)
+            filter_wrapper(fld);
+    }
+
+    if (!sw_sponge)
+        return;
 
     auto sponge_layer_wrapper = [&]<Lbc_location location, bool sw_recycle>(
             std::map<std::string, std::vector<TF>>& lbc_map,
