@@ -91,6 +91,10 @@ class Boundary_lateral
 
         std::vector<std::string> slist;
 
+        // Settings of other classes, for the consistency checks.
+        std::string swlspres;
+        std::vector<std::string> outflow_list;
+
         // Sponge/diffusion layer:
         bool sw_sponge;
         int n_sponge = 0;

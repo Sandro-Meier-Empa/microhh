@@ -233,8 +233,8 @@ namespace
             for (int i=istart; i<iend; ++i)
                 for (int n=2; n<=nsponge; ++n)
                 {
-                    const int kstride_lbc = jgc + nsponge;
-                    const int jlbc = (location==Lbc_location::South) ? jgc+n-1 : nsponge-n;
+                    // `v` at `jend-(n-1)`: the north LBC holds `v` at `jend` at index `nsponge`.
+                    const int jlbc = (location==Lbc_location::South) ? jgc+n-1 : nsponge-(n-1);
                     const int ijk_lbc = i + jlbc*icells + k*icells*(jgc_pad+nsponge);
 
                     const int j = (location==Lbc_location::South) ? jstart+(n-1) : jend-(n-1);
@@ -843,6 +843,11 @@ Boundary_lateral<TF>::Boundary_lateral(
 {
     sw_openbc = inputin.get_item<bool>("boundary_lateral", "sw_openbc", "", false);
 
+    // The pressure solver has its own switch: a periodic solver with open boundaries, or the
+    // other way around, runs without an error and gives a wrong flow.
+    if (sw_openbc != inputin.get_item<bool>("pres", "sw_openbc", "", false))
+        throw std::runtime_error("\"sw_openbc\" of [boundary_lateral] and [pres] have to be equal");
+
     if (sw_openbc)
     {
         sw_openbc_uv = inputin.get_item<bool>("boundary_lateral", "sw_openbc_uv", "", true);
@@ -854,6 +859,10 @@ Boundary_lateral<TF>::Boundary_lateral(
         // Check....
         if (sw_openbc_w && sw_neumann_w)
             throw std::runtime_error("Cant have both \"sw_openbc_w\" and \"sw_neumann_w\" = true!");
+
+        // Settings of other classes that have to match the open boundaries; checked in `init()`.
+        swlspres = inputin.get_item<std::string>("force", "swlspres", "", "0");
+        outflow_list = inputin.get_list<std::string>("boundary", "scalar_outflow", "", std::vector<std::string>());
 
         sw_timedep = inputin.get_item<bool>("boundary_lateral", "sw_timedep", "", false);
         loadfreq = inputin.get_item<int>("boundary_lateral", "loadfreq", "");
@@ -924,6 +933,19 @@ void Boundary_lateral<TF>::init()
     auto& md = master.get_MPI_data();
 
     // Checks!
+    if (grid.get_spatial_order() != Grid_order::Second)
+        throw std::runtime_error("Open boundary conditions only work with swspatialorder=2");
+
+    if (swlspres == "uflux")
+        throw std::runtime_error("Open boundary conditions do not work with swlspres=uflux: the lateral boundaries set the mass flux");
+
+    // A prognostic scalar without lateral boundary data and without an in/outflow condition is periodic.
+    for (auto& it : fields.sp)
+        if (!in_list<std::string>(it.first, slist) && !in_list<std::string>(it.first, outflow_list))
+            master.print_warning(
+                    "Scalar \"" + it.first + "\" is in neither \"slist\" of [boundary_lateral] nor "
+                    "\"scalar_outflow\" of [boundary]: its lateral boundaries are periodic");
+
     if (any_true(sw_recycle))
     {
         if (!sw_sponge)
@@ -1368,7 +1390,7 @@ void Boundary_lateral<TF>::create(
         stats.add_tendency(*fields.mt.at("w"), "zh", tend_name, tend_longname);
 
         for (auto& fld : slist)
-            stats.add_tendency(*fields.at.at(fld), "zh", tend_name, tend_longname);
+            stats.add_tendency(*fields.at.at(fld), "z", tend_name, tend_longname);
     }
 }
 
@@ -1700,21 +1722,21 @@ void Boundary_lateral<TF>::exec_lateral_sponge(
             else
                 sponge_layer_wrapper.template operator()<Lbc_location::West, false>(lbc_w, fld);
         }
-        if (md.mpicoordx == md.npx-1 && sw_recycle[Lbc_location::East])
+        if (md.mpicoordx == md.npx-1)
         {
             if (sw_recycle_fld && sw_recycle[Lbc_location::East])
                 sponge_layer_wrapper.template operator()<Lbc_location::East, true>(lbc_e, fld);
             else
                 sponge_layer_wrapper.template operator()<Lbc_location::East, false>(lbc_e, fld);
         }
-        if (md.mpicoordy == 0 && sw_recycle[Lbc_location::South])
+        if (md.mpicoordy == 0)
         {
             if (sw_recycle_fld && sw_recycle[Lbc_location::South])
                 sponge_layer_wrapper.template operator()<Lbc_location::South, true>(lbc_s, fld);
             else
                 sponge_layer_wrapper.template operator()<Lbc_location::South, false>(lbc_s, fld);
         }
-        if (md.mpicoordy == md.npy-1 && sw_recycle[Lbc_location::North])
+        if (md.mpicoordy == md.npy-1)
         {
             if (sw_recycle_fld && sw_recycle[Lbc_location::North])
                 sponge_layer_wrapper.template operator()<Lbc_location::North, true>(lbc_n, fld);

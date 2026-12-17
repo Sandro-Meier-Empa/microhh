@@ -398,7 +398,8 @@ namespace
 
         const TF w_dt = TF(1) / tau_sponge;
 
-        const int jlbc = (location==Lbc_location::South) ? jgc+n-1 : nsponge-n;
+        // `v` at `jend-(n-1)`: the north LBC holds `v` at `jend` at index `nsponge`.
+        const int jlbc = (location==Lbc_location::South) ? jgc+n-1 : nsponge-(n-1);
         const int ijk_lbc = i + jlbc*icells + k*icells*(jgc_pad+nsponge);
 
         const int j = (location==Lbc_location::South) ? jstart+(n-1) : jend-(n-1);
@@ -955,18 +956,15 @@ void Boundary_lateral<TF>::exec_lateral_sponge(
         stats.calc_tend(*fields.mt.at("w"), tend_name);
     }
 
-    // NOTE: this mirrors the CPU code, where the scalar sponge on the east, south and north
-    // edges is only applied if turbulence recycling is enabled on that edge. As recycling is
-    // not supported on the GPU, scalars are only nudged at the west boundary.
     for (auto& fld : slist)
     {
         if (md.mpicoordx == 0)
             sponge_layer_wrapper(Lbc_location::West, lbc_w_g, fld);
-        if (md.mpicoordx == md.npx-1 && sw_recycle[Lbc_location::East])
+        if (md.mpicoordx == md.npx-1)
             sponge_layer_wrapper(Lbc_location::East, lbc_e_g, fld);
-        if (md.mpicoordy == 0 && sw_recycle[Lbc_location::South])
+        if (md.mpicoordy == 0)
             sponge_layer_wrapper(Lbc_location::South, lbc_s_g, fld);
-        if (md.mpicoordy == md.npy-1 && sw_recycle[Lbc_location::North])
+        if (md.mpicoordy == md.npy-1)
             sponge_layer_wrapper(Lbc_location::North, lbc_n_g, fld);
 
         stats.calc_tend(*fields.at.at(fld), tend_name);
