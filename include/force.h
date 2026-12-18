@@ -117,6 +117,7 @@ class Force
         std::vector<TF> wls; ///< Pointer to array large-scale vertical velocity.
 
         std::vector<TF> nudge_factor;  ///< Height varying nudging factor (1/s)
+        std::map<std::string, std::vector<TF>> nudge_factors; ///< Nudging factor per variable: nudgefac_<var> if given, else nudgefac
 
         std::map<std::string, Timedep<TF>*> tdep_ls;
         std::map<std::string, Timedep<TF>*> tdep_geo;
@@ -134,6 +135,7 @@ class Force
         cuda_vector<TF> vg_g;  ///< Pointer to GPU array v-component geostrophic wind.
         cuda_vector<TF> wls_g; ///< Pointer to GPU array large-scale vertical velocity.
         cuda_vector<TF> nudge_factor_g; ///< Pointer to GPU array nudge factor.
+        std::map<std::string, cuda_vector<TF>> nudge_factors_g; ///< Nudging factor per variable on the GPU.
         cuda_vector<TF> nudge_tend_g; ///< Nudging tendency profile.
         std::map<std::string, cuda_vector<TF>> lsprofs_g;    ///< Map of profiles with forcings stored by its name.
         std::map<std::string, cuda_vector<TF>> nudgeprofs_g; ///< Map of nudging profiles stored by its name.

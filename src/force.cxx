@@ -589,7 +589,10 @@ void Force<TF>::init()
     {
         nudge_factor.resize(gd.kcells);
         for (auto& it : nudgelist)
+        {
             nudgeprofs[it] = std::vector<TF>(gd.kcells);
+            nudge_factors[it] = std::vector<TF>(gd.kcells);
+        }
     }
 
     if (swrotation_2d)
@@ -778,6 +781,20 @@ void Force<TF>::create(Input& inputin, Netcdf_handle& input_nc, Stats<TF>& stats
             throw std::runtime_error(msg);
         }
         std::rotate(nudge_factor.rbegin(), nudge_factor.rbegin() + gd.kstart, nudge_factor.rend());
+
+        // A variable with its own profile nudgefac_<var> in the input uses that one, all others nudgefac.
+        for (auto& it : nudgelist)
+        {
+            const std::string name = "nudgefac_" + it;
+            if (group_nc.variable_exists(name))
+            {
+                group_nc.get_variable(nudge_factors.at(it), name, {0}, {gd.ktot});
+                std::rotate(nudge_factors.at(it).rbegin(), nudge_factors.at(it).rbegin() + gd.kstart, nudge_factors.at(it).rend());
+                master.print_message("Nudging %s with its own factor %s\n", it.c_str(), name.c_str());
+            }
+            else
+                nudge_factors.at(it) = nudge_factor;
+        }
 
         // check whether the fields in the list exist in the prognostic fields
         for (auto& it : nudgelist)
@@ -1021,7 +1038,7 @@ void Force<TF>::exec(double dt, Thermo<TF>& thermo, Stats<TF>& stats)
 
             calc_nudging_tendency<TF>(
                     fields.at.at(it)->fld.data(), fields.ap.at(it)->fld_mean.data(),
-                    nudgeprofs.at(it).data(), nudge_factor.data(),
+                    nudgeprofs.at(it).data(), nudge_factors.at(it).data(),
                     gd.istart, gd.iend, gd.jstart, gd.jend, gd.kstart, gd.kend,
                     gd.icells, gd.ijcells);
 
